@@ -1,0 +1,96 @@
+name: Static Checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-scripts:
+    name: Validate scripts and configs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js (syntax checking only)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Python syntax
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/*.py
+
+      - name: Bash syntax
+        run: |
+          set -euo pipefail
+          bash -n build_apk.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S error build_apk.sh
+          else
+            echo "shellcheck is not installed on this runner; bash -n passed"
+          fi
+
+      - name: JSON syntax
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          for path in (Path("frida-gadget.config"), Path("frida-gadget-listen.config")):
+              data = json.loads(path.read_text(encoding="utf-8"))
+              assert isinstance(data, dict), f"{path}: root must be an object"
+              print(f"ok: {path} ({data['interaction']['type']} mode)")
+          PY
+
+      - name: JavaScript syntax
+        run: |
+          set -euo pipefail
+          node --check overlay.js
+          node --check payload_example.js
+
+      - name: Verify overlay payload placeholder and build-time rendering contract
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          overlay = Path("overlay.js").read_text(encoding="utf-8")
+          payload = Path("payload_example.js").read_text(encoding="utf-8")
+          sentinel = '"__BLOXXY_DEFAULT_PAYLOAD_UNSET__"'
+
+          assert overlay.count(sentinel) == 2, (
+              "overlay.js must contain exactly two sentinel literals: one for "
+              "build-time replacement and one for the standalone fallback check"
+          )
+          assert "new Function(source)" in overlay
+          assert "TYPE_APPLICATION_OVERLAY" in overlay
+          assert "FLAG_NOT_FOCUSABLE" in overlay
+
+          rendered = overlay.replace(sentinel, json.dumps(payload, ensure_ascii=False), 1)
+          rendered = rendered.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+          assert "BLOXXY_PAYLOAD" in rendered
+          assert "__BLOXXY_DEFAULT_PAYLOAD_UNSET__" in rendered
+          print("overlay/payload substitution contract is valid")
+          PY
+
+      - name: Check Python helper imports and CLI help
+        run: |
+          set -euo pipefail
+          python3 scripts/inspect_input.py --help >/dev/null
+          python3 scripts/prepare_decoded.py --help >/dev/null
+          python3 scripts/verify_apk.py --help >/dev/null
+          python3 scripts/get_release_asset.py --help >/dev/null
+

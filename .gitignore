@@ -1,0 +1,19 @@
+# Build outputs and downloaded inputs
+dist/
+work/
+input/
+tools/
+
+# Signing material must never be committed
+*.keystore
+*.jks
+*.p12
+*.idsig
+
+# Python and temporary files
+__pycache__/
+*.pyc
+.pytest_cache/
+*.tmp
+*.log
+

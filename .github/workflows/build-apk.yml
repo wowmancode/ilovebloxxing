@@ -1,0 +1,316 @@
+name: Build Instrumented Roblox APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      apkm_url:
+        description: Target APKM URL; downloaded only inside the GitHub-hosted runner
+        required: true
+        type: string
+        default: https://github.com/wowmancode/ilovebloxxing/releases/download/bloxxy/com.roblox.client_2.749.1427-24086_3arch_4ad3c134cec29bbbf7c4178b3cdb71f6_apkmirror.com.apkm
+      frida_version:
+        description: Frida Gadget version, "latest", or "latest-major:17"
+        required: true
+        type: string
+        default: latest-major:17
+      apktool_version:
+        description: Apktool release version or "latest"
+        required: true
+        type: string
+        default: latest
+      apkeditor_version:
+        description: APKEditor release version or "latest"
+        required: true
+        type: string
+        default: latest
+      build_tools_version:
+        description: Android SDK Build-Tools version (must be >= 35.0.0 for zipalign -P)
+        required: true
+        type: string
+        default: "35.0.0"
+      debuggable:
+        description: Set android:debuggable=true (enables run-as for app-private payload files)
+        required: false
+        type: boolean
+        default: false
+      no_armv7:
+        description: Build arm64-v8a only instead of requiring armeabi-v7a as well
+        required: false
+        type: boolean
+        default: false
+      rename_gadget:
+        description: Rename the embedded Gadget library to libbloxxcore.so
+        required: false
+        type: boolean
+        default: false
+      listen_mode:
+        description: Build the local-socket listen-mode variant instead of script mode
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: Optional GitHub release tag to create/update after a manual build
+        required: false
+        type: string
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-apk:
+    name: Build signed APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      APKM_URL: ${{ github.event.inputs.apkm_url || 'https://github.com/wowmancode/ilovebloxxing/releases/download/bloxxy/com.roblox.client_2.749.1427-24086_3arch_4ad3c134cec29bbbf7c4178b3cdb71f6_apkmirror.com.apkm' }}
+      FRIDA_VERSION: ${{ github.event.inputs.frida_version || 'latest-major:17' }}
+      APKTOOL_VERSION: ${{ github.event.inputs.apktool_version || 'latest' }}
+      APKEDITOR_VERSION: ${{ github.event.inputs.apkeditor_version || 'latest' }}
+      BUILD_TOOLS_VERSION: ${{ github.event.inputs.build_tools_version || '35.0.0' }}
+      DEBUGGABLE: ${{ github.event.inputs.debuggable || 'false' }}
+      NO_ARMV7: ${{ github.event.inputs.no_armv7 || 'false' }}
+      RENAME_GADGET: ${{ github.event.inputs.rename_gadget || 'false' }}
+      LISTEN_MODE: ${{ github.event.inputs.listen_mode || 'false' }}
+      RELEASE_TAG: ${{ github.event.inputs.release_tag || '' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android Build-Tools
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "build-tools;${BUILD_TOOLS_VERSION}"
+          if [[ ! -x "${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}/zipalign" ]]; then
+            echo "zipalign missing after installing build-tools;${BUILD_TOOLS_VERSION}" >&2
+            exit 1
+          fi
+          echo "${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}" >> "$GITHUB_PATH"
+
+      - name: Download Apktool, APKEditor, and Frida Gadget on runner
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TOOLS="$RUNNER_TEMP/bloxxy-tools"
+          mkdir -p "$TOOLS"
+
+          python3 scripts/get_release_asset.py \
+            --repo iBotPeaches/Apktool \
+            --version "$APKTOOL_VERSION" \
+            --asset '(?i)^apktool.*\.jar$' \
+            --output "$TOOLS/apktool.jar"
+
+          python3 scripts/get_release_asset.py \
+            --repo REAndroid/APKEditor \
+            --version "$APKEDITOR_VERSION" \
+            --asset '(?i)^APKEditor.*\.jar$' \
+            --output "$TOOLS/APKEditor.jar"
+
+          RESOLVED_FRIDA="$(
+            python3 scripts/get_release_asset.py \
+              --repo frida/frida \
+              --version "$FRIDA_VERSION" \
+              --asset '^frida-gadget-\d+\.\d+\.\d+-android-arm64\.so\.xz$' \
+              --output "$TOOLS/frida-arm64.so.xz" \
+              --print-version
+          )"
+          echo "Resolved Frida Gadget version: ${RESOLVED_FRIDA}"
+
+          python3 - "$RESOLVED_FRIDA" <<'PY'
+          import sys
+          version = tuple(int(part) for part in sys.argv[1].split("."))
+          if version < (16, 5, 0):
+              raise SystemExit(
+                  f"Frida {sys.argv[1]} is too old; require >= 16.5, with 17.x preferred"
+              )
+          if version[0] < 17:
+              print(
+                  f"WARNING: Frida {sys.argv[1]} is supported but 17.x is preferred",
+                  file=sys.stderr,
+              )
+          PY
+
+          xz -dc "$TOOLS/frida-arm64.so.xz" > "$TOOLS/frida-arm64.so"
+
+          if [[ "$NO_ARMV7" != "true" ]]; then
+            python3 scripts/get_release_asset.py \
+              --repo frida/frida \
+              --version "$RESOLVED_FRIDA" \
+              --asset "^frida-gadget-${RESOLVED_FRIDA}-android-arm\\.so\\.xz$" \
+              --output "$TOOLS/frida-arm.so.xz"
+            xz -dc "$TOOLS/frida-arm.so.xz" > "$TOOLS/frida-arm.so"
+          fi
+
+          ls -lh "$TOOLS"
+          {
+            echo "FRIDA_VERSION_RESOLVED=${RESOLVED_FRIDA}"
+            echo "BLOXXY_TOOLS=${TOOLS}"
+          } >> "$GITHUB_ENV"
+
+      - name: Download target Roblox APKM inside runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          DEST="$RUNNER_TEMP/roblox-input.apkm"
+          mkdir -p "$RUNNER_TEMP/apkm-download"
+
+          if [[ "$APKM_URL" =~ ^https://github\.com/([^/]+)/([^/]+)/releases/download/(.+)/([^/?]+)(\?.*)?$ ]]; then
+            REPO="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+            TAG="${BASH_REMATCH[3]}"
+            ASSET="${BASH_REMATCH[4]}"
+
+            echo "Downloading private/public GitHub release asset ${REPO}@${TAG}/${ASSET}"
+            if ! gh release download "$TAG" \
+              --repo "$REPO" \
+              --pattern "$ASSET" \
+              --dir "$RUNNER_TEMP/apkm-download"; then
+              echo "gh release download failed; retrying with authenticated curl" >&2
+              curl -fL --retry 5 --retry-delay 5 \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                "$APKM_URL" -o "$DEST"
+            else
+              DOWNLOADED="$RUNNER_TEMP/apkm-download/$ASSET"
+              if [[ ! -f "$DOWNLOADED" ]]; then
+                echo "gh completed but did not create $DOWNLOADED" >&2
+                exit 1
+              fi
+              mv "$DOWNLOADED" "$DEST"
+            fi
+          else
+            curl -fL --retry 5 --retry-delay 5 --retry-all-errors \
+              "$APKM_URL" -o "$DEST"
+          fi
+
+          [[ -s "$DEST" ]] || { echo "Downloaded APKM is empty" >&2; exit 1; }
+          python3 -c 'import sys, zipfile; assert zipfile.is_zipfile(sys.argv[1])' "$DEST"
+          echo "APK_INPUT=$DEST" >> "$GITHUB_ENV"
+          sha256sum "$DEST" | tee "$RUNNER_TEMP/roblox-input.sha256"
+
+      - name: Prepare optional persistent signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            chmod 600 "$RUNNER_TEMP/release.keystore"
+            echo "BLOXXY_KEYSTORE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "Using persistent keystore from repository secret ANDROID_KEYSTORE_BASE64"
+          else
+            echo "No ANDROID_KEYSTORE_BASE64 secret configured; build_apk.sh will generate an ephemeral development keystore"
+          fi
+
+      - name: Build, align, sign, and verify APK
+        env:
+          BLOXXY_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          BLOXXY_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          BLOXXY_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          BLOXXY_EMIT_DEV_KEYSTORE: "0"
+        run: |
+          set -euo pipefail
+          SAFE_REF="${GITHUB_REF_NAME//[^A-Za-z0-9._-]/_}"
+          MODE="script"
+          if [[ "$LISTEN_MODE" == "true" ]]; then
+            MODE="listen"
+          fi
+          OUT="$GITHUB_WORKSPACE/dist/roblox-bloxxy-${SAFE_REF}-${GITHUB_RUN_NUMBER}-${MODE}.apk"
+
+          ARGS=(
+            --input "$APK_INPUT"
+            --output "$OUT"
+            --work-dir "$RUNNER_TEMP/bloxxy-work-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            --gadget-arm64 "$RUNNER_TEMP/bloxxy-tools/frida-arm64.so"
+            --apktool "$RUNNER_TEMP/bloxxy-tools/apktool.jar"
+            --apkeditor "$RUNNER_TEMP/bloxxy-tools/APKEditor.jar"
+          )
+
+          if [[ "$NO_ARMV7" == "true" ]]; then
+            ARGS+=(--no-armv7)
+          else
+            ARGS+=(--gadget-arm "$RUNNER_TEMP/bloxxy-tools/frida-arm.so")
+          fi
+
+          if [[ "$DEBUGGABLE" == "true" ]]; then
+            ARGS+=(--debuggable)
+          fi
+          if [[ "$RENAME_GADGET" == "true" ]]; then
+            ARGS+=(--rename-gadget)
+          fi
+          if [[ "$LISTEN_MODE" == "true" ]]; then
+            ARGS+=(--listen)
+          fi
+          if [[ -n "${BLOXXY_KEYSTORE:-}" ]]; then
+            ARGS+=(--keystore "$BLOXXY_KEYSTORE")
+          fi
+
+          bash ./build_apk.sh "${ARGS[@]}"
+
+          {
+            echo "APK_OUT=${OUT}"
+            echo "APK_MODE=${MODE}"
+            echo "APK_OUT_BASENAME=$(basename "$OUT")"
+          } >> "$GITHUB_ENV"
+
+          cat "${OUT}.sha256"
+          cat "${OUT}.verify.json"
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: roblox-bloxxy-${{ github.run_number }}-${{ env.APK_MODE }}
+          path: |
+            ${{ env.APK_OUT }}
+            ${{ env.APK_OUT }}.sha256
+            ${{ env.APK_OUT }}.verify.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="${RELEASE_TAG:?release_tag input is required to publish a manual build}"
+          fi
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$APK_OUT" "${APK_OUT}.sha256" "${APK_OUT}.verify.json" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" \
+              "$APK_OUT" "${APK_OUT}.sha256" "${APK_OUT}.verify.json" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --generate-notes
+          fi
+

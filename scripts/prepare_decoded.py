@@ -710,26 +710,39 @@ def render_gadget_config(
 
     runtime = config.get("runtime")
     if runtime is None:
-        runtime = {}
-        config["runtime"] = runtime
-    if not isinstance(runtime, dict):
-        raise PrepareError("Gadget config 'runtime' must be a JSON object")
-    if runtime.get("type") != "qjs":
-        if "type" in runtime:
+        config["runtime"] = "qjs"
+    elif isinstance(runtime, str):
+        if runtime != "qjs":
             raise PrepareError(
-                f"Gadget config runtime.type must be 'qjs', found {runtime.get('type')!r}"
+                f"Gadget config runtime must be 'qjs', found {runtime!r}"
             )
-        runtime["type"] = "qjs"
+    elif isinstance(runtime, dict):
+        runtime_type = runtime.get("type")
+        if runtime_type != "qjs":
+            raise PrepareError(
+                f"Gadget config runtime.type must be 'qjs', found {runtime_type!r}"
+            )
+        # Frida 17 Config.runtime is a ScriptRuntime enum serialized as a
+        # string nick. Normalize the legacy object form to "qjs".
+        config["runtime"] = "qjs"
+        log("Normalized legacy runtime object to Frida 17 enum string 'qjs'")
+    else:
+        raise PrepareError("Gadget config 'runtime' must be 'qjs'")
 
-    java_config = config.get("java")
-    if java_config is None:
-        java_config = {}
-        config["java"] = java_config
-    if not isinstance(java_config, dict):
-        raise PrepareError("Gadget config 'java' must be a JSON object")
-    if java_config.get("enabled") is False:
-        raise PrepareError("Gadget config must keep java.enabled=true for the overlay")
-    java_config["enabled"] = True
+    # Frida 17.31.1 Gadget Config defines only interaction, teardown, runtime,
+    # and code_signing. The Android Java bridge is provided by the runtime when
+    # Java.perform is used; there is no java/log config object.
+    if "java" in config:
+        java_config = config.pop("java")
+        if isinstance(java_config, dict) and java_config.get("enabled") is False:
+            raise PrepareError(
+                "Frida 17 Android Gadget has no java.enabled switch; Java is "
+                "provided automatically by the runtime"
+            )
+        log("Removed legacy 'java' key unsupported by Frida 17 Gadget config")
+    if "log" in config:
+        config.pop("log")
+        log("Removed legacy 'log' key unsupported by Frida 17 Gadget config")
 
     interaction = config.get("interaction")
     if not isinstance(interaction, dict):
@@ -759,12 +772,6 @@ def render_gadget_config(
         raise PrepareError(
             f"Unsupported Gadget interaction.type {interaction_type!r}; expected script or listen"
         )
-
-    log_config = config.get("log")
-    if log_config is None:
-        config["log"] = {"level": "info"}
-    elif isinstance(log_config, dict) and "level" not in log_config:
-        log_config["level"] = "info"
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")

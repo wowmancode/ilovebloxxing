@@ -270,7 +270,7 @@ Full payload-delivery instructions are in [HOW_TO_EXECUTE_CODE.md](HOW_TO_EXECUT
    - `System.loadLibrary("<gadget>")` is injected at the start of Application `<clinit>()V`. If `<clinit>` is absent, one is created. If the manifest uses the framework default Application, a small `com.roblox.client.BloxxyApplication` subclass is synthesized and referenced in the manifest.
    - `apktool.yml` gets `so` in `doNotCompress`; later `strip-signatures` also forces every `lib/**/*.so` entry to be stored uncompressed.
    - `payload_example.js` is JSON-encoded into the first sentinel in `overlay.js`.
-   - The Gadget config is validated for `runtime.type = "qjs"`, `java.enabled = true`, and `lib<gadget>.overlay.so` for script mode.
+   - The Gadget config is normalized to Frida 17's schema: `runtime` is the enum string `"qjs"`, script mode uses `lib<gadget>.overlay.so` plus `on_change: "reload"`, and unsupported legacy `java`/`log` keys are removed.
    - With `--absolute-overlay`, `BloxxyBootstrap.prepareOverlay()` is generated in SMALI and called before `System.loadLibrary`; it writes the rendered overlay to the primary user's app-private files directory.
 5. **Inject native assets**
    - `libfrida-gadget.so` (or `libbloxxcore.so` with `--rename-gadget`), `lib<gadget>.config.so`, and `lib<gadget>.overlay.so` are copied into every required ABI directory.
@@ -287,7 +287,7 @@ Full payload-delivery instructions are in [HOW_TO_EXECUTE_CODE.md](HOW_TO_EXECUT
    - `scripts/verify_apk.py` independently parses the final APK:
      - ZIP integrity and required ABI entries.
      - Gadget ELF class, machine, and `PT_LOAD` alignment (`0x4000` minimum for 64-bit `arm64-v8a`/`x86_64`, `0x1000` minimum for 32-bit `armeabi-v7a`/`x86`).
-     - Config JSON mode, loopback/port rules, QJS runtime, and Java bridge.
+     - Config JSON mode, loopback/port rules, Frida 17 `runtime: "qjs"`, and absence of unsupported legacy keys.
      - Overlay controls and embedded payload content.
      - DEX structure and the exact target class's `<clinit>`: `const-string "<gadget>"` immediately followed by `System.loadLibrary(String)`.
      - Stored `.so` local-header data offsets at 16 KiB boundaries plus `zipalign -c -P 16 4`.
@@ -307,17 +307,11 @@ Full payload-delivery instructions are in [HOW_TO_EXECUTE_CODE.md](HOW_TO_EXECUT
     "path": "libfrida-gadget.overlay.so",
     "on_change": "reload"
   },
-  "runtime": {
-    "type": "qjs"
-  },
-  "java": {
-    "enabled": true
-  },
-  "log": {
-    "level": "info"
-  }
+  "runtime": "qjs"
 }
 ```
+
+In Frida 17.31.1, Gadget's `Config` class serializes `runtime` as a `ScriptRuntime` enum string (`"qjs"`) and defines no `java` or `log` objects. The Android Java bridge is provided automatically by the Gadget runtime when the script uses `Java.perform`. Older guides that use `"runtime": {"type": "qjs"}` or `"java": {"enabled": true}` can cause config rejection; the pipeline strips those legacy keys during rendering.
 
 Gadget loads the bundled overlay at startup. The overlay waits for the Android Application context, checks overlay permission, attaches the floating button, and offers:
 
@@ -343,15 +337,7 @@ If `SYSTEM_ALERT_WINDOW` permission is unavailable, `WindowManager.addView` fail
     "on_port_conflict": "fail",
     "on_load": "resume"
   },
-  "runtime": {
-    "type": "qjs"
-  },
-  "java": {
-    "enabled": true
-  },
-  "log": {
-    "level": "info"
-  }
+  "runtime": "qjs"
 }
 ```
 
@@ -403,9 +389,9 @@ App Bundle builds often set `android:extractNativeLibs="false"`. In that mode na
 
 - Frida 16.5+ introduced 16 KiB-compatible Android builds; 17.x is preferred and is the workflow default.
 - Frida 17 Java bridge APIs used by the overlay include `Java.perform`, `Java.use`, `Java.registerClass`, `Java.scheduleOnMainThread`, and overload wrappers.
-- Frida 16.x and 17.x both support the `script` interaction, `on_change: "reload"`, `runtime: {"type": "qjs"}`, and the Android config lookup beside the loaded library.
+- Frida 17.31.1 supports `interaction.type = "script"`, `on_change: "reload"`, and `runtime: "qjs"`. Its Gadget `Config` has no `java` or `log` keys; the Android Java bridge is available from the runtime.
 - On Android, Gadget derives the config filename from the loaded library basename (`lib<name>.config.so` in this pipeline). If a specific 17.x build ignores a renamed config, use `--gadget-name frida-gadget` or the listen-mode variant.
-- Relative script paths in script mode are expected to resolve beside the config file; if a specific Gadget build treats them relative to the process working directory, use listen mode or point `interaction.path` at an absolute readable path.
+- Frida 17.31.1 resolves relative script paths against the Gadget directory (`Path.get_dirname(gadget_path)`), so the bundled overlay beside `lib<name>.config.so` is found without relying on process CWD. `--absolute-overlay` remains available as a fallback for primary-user app-private storage.
 
 ## Android 17 unknowns: if Android 17 blocks X, do Y
 

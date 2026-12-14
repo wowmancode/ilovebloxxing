@@ -220,13 +220,13 @@ Fallbacks:
     "path": "libfrida-gadget.overlay.so",
     "on_change": "reload"
   },
-  "runtime": {
-    "type": "qjs"
-  }
+  "runtime": "qjs"
 }
 ```
 
-2. On a specific Frida build that resolves relative script paths against the process working directory rather than the config directory, use listen mode or point `interaction.path` at a readable absolute path. The shipped relative path assumes Gadget resolves the overlay beside `lib<name>.config.so`; this is an inline uncertainty worth verifying with the chosen 17.x Gadget build.
+   The Frida 17.31.1 Gadget `Config` class defines `runtime` as a `ScriptRuntime` enum serialized as the string `"qjs"` and has no `java` or `log` keys. An older config containing `"runtime": {"type": "qjs"}` or `"java": {"enabled": true}` can fail deserialization, causing Gadget to fall back to its default listen mode and never execute the overlay script.
+
+2. Frida 17.31.1 resolves relative script paths against the Gadget directory. If a custom build or path fails, rebuild with `absolute_overlay=true`, use a readable absolute path, or use listen mode.
 
 3. Use the overlay text field or the listen-mode local socket instead of file input.
 

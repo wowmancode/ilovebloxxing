@@ -51,6 +51,9 @@ jobs:
           for path in (Path("frida-gadget.config"), Path("frida-gadget-listen.config")):
               data = json.loads(path.read_text(encoding="utf-8"))
               assert isinstance(data, dict), f"{path}: root must be an object"
+              assert data.get("runtime") == "qjs", f"{path}: runtime must be the string 'qjs'"
+              assert "java" not in data, f"{path}: Frida 17 Gadget Config has no 'java' key"
+              assert "log" not in data, f"{path}: Frida 17 Gadget Config has no 'log' key"
               print(f"ok: {path} ({data['interaction']['type']} mode)")
           PY
 

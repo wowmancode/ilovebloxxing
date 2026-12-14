@@ -8,7 +8,8 @@ non-root instrumentation build:
   * gadget, config, and overlay entries exist for every required ABI;
   * gadget ELF is the right architecture and its PT_LOAD segments satisfy the
     16 KiB page-size requirement on arm64-v8a (4 KiB minimum on armv7);
-  * config JSON enables the Java bridge, uses qjs, and has the right mode;
+  * config JSON uses the Frida 17 schema (runtime = "qjs"), avoids unsupported
+    legacy keys, and has the right interaction mode;
   * the embedded overlay contains the payload executor and expected features;
   * the Application class's <clinit> in the correct classes*.dex contains
     const-string("<gadget>") immediately followed by
@@ -647,8 +648,7 @@ class Verifier:
                         abi_result["config"].update(
                             {
                                 "interaction_type": config.get("interaction", {}).get("type"),
-                                "runtime": config.get("runtime", {}).get("type"),
-                                "java_enabled": config.get("java", {}).get("enabled"),
+                                "runtime": config.get("runtime"),
                             }
                         )
                     except Exception as exc:
@@ -704,10 +704,13 @@ class Verifier:
         self.report["checks"]["embedded"] = abi_report
 
     def verify_config_object(self, config: dict[str, Any], label: str) -> None:
-        if config.get("java", {}).get("enabled") is not True:
-            self.fail(f"{label}: java.enabled must be true")
-        if config.get("runtime", {}).get("type") != "qjs":
-            self.fail(f"{label}: runtime.type must be 'qjs'")
+        if config.get("runtime") != "qjs":
+            self.fail(f"{label}: runtime must be the Frida enum string 'qjs'")
+        for unsupported in ("java", "log"):
+            if unsupported in config:
+                self.fail(
+                    f"{label}: Frida 17 Gadget Config does not define {unsupported!r}"
+                )
 
         interaction = config.get("interaction", {})
         if self.args.config_mode == "script":

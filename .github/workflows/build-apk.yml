@@ -232,6 +232,27 @@ jobs:
             echo "BLOXXY_TOOLS=${TOOLS}"
           } >> "$GITHUB_ENV"
 
+      - name: Inspect Frida Gadget config behavior on diagnostic builds
+        if: github.event.inputs.diagnostic == 'true'
+        run: |
+          set -euo pipefail
+          echo "Frida Gadget binary config strings:"
+          strings "$RUNNER_TEMP/bloxxy-tools/frida-arm64.so" | grep -E 'FRIDA_GADGET_CONFIG|GADGET_CONFIG|\.config\.so|on_change|interaction' | sort -u | head -n 120 || true
+          for URL in \
+            "https://github.com/frida/frida-core/archive/refs/tags/${FRIDA_VERSION_RESOLVED}.tar.gz" \
+            "https://github.com/frida/frida/archive/refs/tags/${FRIDA_VERSION_RESOLVED}.tar.gz"; do
+            if curl -fsSL "$URL" -o "$RUNNER_TEMP/frida-src.tar.gz"; then
+              mkdir -p "$RUNNER_TEMP/frida-src"
+              tar -xzf "$RUNNER_TEMP/frida-src.tar.gz" -C "$RUNNER_TEMP/frida-src"
+              echo "Frida source matches for $URL:"
+              find "$RUNNER_TEMP/frida-src" -type f \( -name '*.vala' -o -name '*.c' -o -name '*.cc' -o -name '*.h' \) -print0 \
+                | xargs -0 grep -nH -E 'FRIDA_GADGET_CONFIG|interaction\.path|Path\.is_absolute|config\.so' \
+                | head -n 160 || true
+              break
+            fi
+          done
+          true
+
       - name: Download target Roblox APKM inside runner
         env:
           GH_TOKEN: ${{ github.token }}

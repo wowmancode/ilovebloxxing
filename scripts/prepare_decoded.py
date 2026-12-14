@@ -31,6 +31,7 @@ from typing import Any
 
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 ANDROID_ATTR_NAME = f"{{{ANDROID_NS}}}name"
+ANDROID_ATTR_LABEL = f"{{{ANDROID_NS}}}label"
 ANDROID_ATTR_EXTRACT = f"{{{ANDROID_NS}}}extractNativeLibs"
 ANDROID_ATTR_DEBUGGABLE = f"{{{ANDROID_NS}}}debuggable"
 ANDROID_ATTR_SPLIT = f"{{{ANDROID_NS}}}split"
@@ -92,6 +93,7 @@ def patch_manifest(
     gadget_name: str,
     debuggable: bool,
     merged_splits: bool,
+    diagnostic: bool = False,
 ) -> dict[str, Any]:
     manifest_path = decoded_dir / "AndroidManifest.xml"
     if not manifest_path.is_file():
@@ -160,6 +162,10 @@ def patch_manifest(
     application.set(ANDROID_ATTR_EXTRACT, "true")
     if debuggable:
         application.set(ANDROID_ATTR_DEBUGGABLE, "true")
+    if diagnostic:
+        # Make the installed diagnostic build visually distinguishable from
+        # the Play Store Roblox app without requiring ADB or app inspection.
+        application.set(ANDROID_ATTR_LABEL, "Bloxxy Roblox")
 
     # Add required normal/special permissions before <application>. Duplicates
     # are avoided by comparing android:name values exactly.
@@ -222,6 +228,7 @@ def patch_manifest(
         "permissions": sorted(existing_permissions),
         "debuggable": application.get(ANDROID_ATTR_DEBUGGABLE) == "true",
         "extract_native_libs": application.get(ANDROID_ATTR_EXTRACT) == "true",
+        "application_label": application.get(ANDROID_ATTR_LABEL),
     }
 
 
@@ -796,6 +803,7 @@ def main() -> int:
             args.gadget_name,
             args.debuggable,
             args.merged_splits,
+            args.diagnostic,
         )
         application_class = manifest_info["application_class"]
 
@@ -874,6 +882,7 @@ def main() -> int:
             "permissions": manifest_info["permissions"],
             "extract_native_libs": manifest_info["extract_native_libs"],
             "debuggable": manifest_info["debuggable"],
+            "application_label": manifest_info["application_label"],
             "merged_splits": args.merged_splits,
             "do_not_compress_so_added": do_not_compress_added,
             "overlay_bytes": overlay_bytes,

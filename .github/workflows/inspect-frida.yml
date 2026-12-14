@@ -1,0 +1,32 @@
+name: Inspect Frida Gadget Source
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Inspect Frida 17.31.1 Gadget config parsing and path handling
+        run: |
+          set -euo pipefail
+          curl -fsSL \
+            "https://github.com/frida/frida-core/archive/refs/tags/17.31.1.tar.gz" \
+            -o "$RUNNER_TEMP/frida-core.tar.gz"
+          mkdir -p "$RUNNER_TEMP/frida-core"
+          tar -xzf "$RUNNER_TEMP/frida-core.tar.gz" -C "$RUNNER_TEMP/frida-core"
+          GADGET_VALA="$(find "$RUNNER_TEMP/frida-core" -path '*/lib/gadget/gadget.vala' -print -quit)"
+          echo "Gadget source: $GADGET_VALA"
+          for pattern in '"interaction"' '"script"' '"listen"' '"runtime"' '"java"' '"on_change"'; do
+            echo "================ $pattern ================"
+            grep -n -C 10 -F "$pattern" "$GADGET_VALA" | head -n 140 || true
+          done
+          echo "================ Path.is_absolute ================"
+          grep -n -C 18 -F 'Path.is_absolute' "$GADGET_VALA" | head -n 180 || true
+          echo "================ ScriptInteraction ================"
+          grep -n -C 24 -F 'ScriptInteraction' "$GADGET_VALA" | head -n 220 || true
+          true
+

@@ -49,10 +49,10 @@ on:
         type: boolean
         default: false
       release_tag:
-        description: Optional GitHub release tag to create/update after a manual build
+        description: GitHub Release tag to create/update; clear it to use an Actions artifact instead
         required: false
         type: string
-        default: ""
+        default: "bloxxy-build"
   push:
     tags:
       - "v*"
@@ -255,7 +255,10 @@ jobs:
           if [[ "$LISTEN_MODE" == "true" ]]; then
             MODE="listen"
           fi
-          OUT="$GITHUB_WORKSPACE/dist/roblox-bloxxy-${SAFE_REF}-${GITHUB_RUN_NUMBER}-${MODE}.apk"
+          # Stable per-ref/mode filename so a rolling release such as
+          # bloxxy-build replaces its previous APK with --clobber instead of
+          # accumulating one large asset per workflow run.
+          OUT="$GITHUB_WORKSPACE/dist/roblox-bloxxy-${SAFE_REF}-${MODE}.apk"
 
           ARGS=(
             --input "$APK_INPUT"
@@ -297,6 +300,10 @@ jobs:
           cat "${OUT}.verify.json"
 
       - name: Upload signed APK artifact
+        # Release publishing is the default output. Artifacts are used only
+        # when a manual run explicitly clears release_tag, avoiding Actions
+        # artifact storage quotas that do not affect Release assets.
+        if: github.ref_type != 'tag' && (github.event_name != 'workflow_dispatch' || github.event.inputs.release_tag == '')
         uses: actions/upload-artifact@v4
         with:
           name: roblox-bloxxy-${{ github.run_number }}-${{ env.APK_MODE }}

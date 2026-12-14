@@ -41,7 +41,7 @@ The workflow `.github/workflows/build-apk.yml` performs the complete build on `u
    `https://github.com/wowmancode/ilovebloxxing/releases/download/bloxxy/com.roblox.client_2.749.1427-24086_3arch_4ad3c134cec29bbbf7c4178b3cdb71f6_apkmirror.com.apkm`
 
 4. Runs `build_apk.sh` with APKEditor, Apktool, `zipalign -P 16`, `apksigner`, and independent verification.
-5. Uploads only the signed APK, its `.sha256` file, and its `.verify.json` report.
+5. Publishes the signed APK, its `.sha256` file, and its `.verify.json` report to a GitHub Release (`bloxxy-build` by default for manual runs, or the pushed tag name), or uploads them as an Actions artifact when `release_tag` is cleared.
 
 ### Trigger from the web UI
 
@@ -62,7 +62,7 @@ The workflow `.github/workflows/build-apk.yml` performs the complete build on `u
 | `no_armv7` | `false` | If false, `armeabi-v7a` is required and verified |
 | `rename_gadget` | `false` | Emits `libbloxxcore.so` instead of `libfrida-gadget.so` |
 | `listen_mode` | `false` | Uses `frida-gadget-listen.config` (loopback port 27183) instead of script mode |
-| `release_tag` | empty | Optional tag for creating or updating a GitHub Release after a manual build |
+| `release_tag` | `bloxxy-build` | Creates or updates this Release with the signed APK, checksum, and verification report; clear it to use an Actions artifact instead |
 
 ### Trigger from the command line
 
@@ -269,7 +269,7 @@ Full payload-delivery instructions are in [HOW_TO_EXECUTE_CODE.md](HOW_TO_EXECUT
    - Old `META-INF` signature entries are removed.
    - All `.so` entries are stored uncompressed.
    - `zipalign -P 16 -f 4` aligns the APK, followed by `zipalign -c -P 16 4`.
-   - `apksigner` signs with APK Signature Scheme v2 and v3 explicitly enabled. A v1 JAR signature is also emitted for compatibility with manifests whose `minSdkVersion` predates API 24.
+   - `apksigner` signs with APK Signature Scheme v2 and v3 explicitly enabled and v4 disabled. Depending on the `apksigner` version and manifest `minSdkVersion`, a v1 JAR signature may be omitted.
 8. **Verify**
    - `scripts/verify_apk.py` independently parses the final APK:
      - ZIP integrity and required ABI entries.

@@ -638,7 +638,7 @@ fi
 [[ -s "$UNSIGNED_APK" ]] || die "apktool produced no APK"
 
 # Remove any original v1 signature entries before aligning and signing. The
-# rebuilt APK is then signed fresh with v1 (compatibility) + v2 + v3.
+# rebuilt APK is then signed fresh with v2 and v3 (v4 disabled).
 CLEAN_APK="$WORK_DIR/unsigned-clean.apk"
 "$PYTHON_BIN" "$ROOT_DIR/scripts/verify_apk.py" strip-signatures "$UNSIGNED_APK" "$CLEAN_APK" \
   || die "Failed to strip old signature entries from rebuilt APK"

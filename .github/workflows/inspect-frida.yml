@@ -20,13 +20,17 @@ jobs:
           tar -xzf "$RUNNER_TEMP/frida-core.tar.gz" -C "$RUNNER_TEMP/frida-core"
           GADGET_VALA="$(find "$RUNNER_TEMP/frida-core" -path '*/lib/gadget/gadget.vala' -print -quit)"
           echo "Gadget source: $GADGET_VALA"
-          for pattern in '"interaction"' '"script"' '"listen"' '"runtime"' '"java"' '"on_change"'; do
-            echo "================ $pattern ================"
-            grep -n -C 10 -F "$pattern" "$GADGET_VALA" | head -n 140 || true
-          done
-          echo "================ Path.is_absolute ================"
-          grep -n -C 18 -F 'Path.is_absolute' "$GADGET_VALA" | head -n 180 || true
-          echo "================ ScriptInteraction ================"
-          grep -n -C 24 -F 'ScriptInteraction' "$GADGET_VALA" | head -n 220 || true
+          echo "================ Config class lines 1-140 ================"
+          sed -n '1,140p' "$GADGET_VALA"
+          echo "================ Location / asset_dir lines 160-360 ================"
+          sed -n '160,360p' "$GADGET_VALA"
+          echo "================ Config discovery lines 640-720 ================"
+          sed -n '640,720p' "$GADGET_VALA"
+          echo "================ ScriptRunner lines 925-990 ================"
+          sed -n '925,990p' "$GADGET_VALA"
+          echo "================ Java/gadget config references ================"
+          find "$RUNNER_TEMP/frida-core" -path '*/lib/gadget/*' -type f -print0 \
+            | xargs -0 grep -nH -E 'java|runtime|GADGET_CONFIG|getenv|get_variable' \
+            | head -n 260 || true
           true
 

@@ -20,10 +20,12 @@ runs entirely on GitHub-hosted runners and never downloads to a developer host.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,6 +35,8 @@ from typing import Any
 
 API_BASE = "https://api.github.com"
 USER_AGENT = "bloxxy-apk-pipeline/1.0"
+API_ATTEMPTS = 6
+DOWNLOAD_ATTEMPTS = 6
 
 
 class FetchError(RuntimeError):
@@ -51,17 +55,46 @@ def github_json(url: str, token: str | None) -> Any:
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise FetchError(
-            f"GitHub API returned HTTP {exc.code} for {url}: {body[:500]}"
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise FetchError(f"GitHub API request failed for {url}: {exc.reason}") from exc
+
+    last_error = f"GitHub API request failed for {url}"
+    for attempt in range(1, API_ATTEMPTS + 1):
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=45) as response:
+                body = response.read().decode("utf-8")
+            return json.loads(body)
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            last_error = (
+                f"GitHub API returned HTTP {exc.code} for {url}: {body[:500]}"
+            )
+            if exc.code < 500 or attempt == API_ATTEMPTS:
+                raise FetchError(last_error) from exc
+            log(
+                f"GitHub API HTTP {exc.code} for {url}; "
+                f"retry {attempt}/{API_ATTEMPTS - 1}"
+            )
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            last_error = f"GitHub API request failed for {url}: {reason}"
+            if attempt == API_ATTEMPTS:
+                raise FetchError(last_error) from exc
+            log(
+                f"GitHub API request failed ({reason}); "
+                f"retry {attempt}/{API_ATTEMPTS - 1}"
+            )
+        except json.JSONDecodeError as exc:
+            last_error = f"GitHub API returned invalid JSON for {url}: {exc}"
+            if attempt == API_ATTEMPTS:
+                raise FetchError(last_error) from exc
+            log(
+                f"GitHub API returned invalid JSON; "
+                f"retry {attempt}/{API_ATTEMPTS - 1}"
+            )
+
+        time.sleep(min(30, 2 ** attempt))
+
+    raise FetchError(last_error)
 
 
 def parse_semver(tag_name: str) -> tuple[int, int, int] | None:
@@ -115,6 +148,26 @@ def resolve_release(
                 f"Invalid latest-major spec {version_spec!r}; expected latest-major:<int>"
             )
         major = int(major_text)
+
+        # Try the small /releases/latest response first. If Frida's current
+        # stable release is already in the requested major line, this avoids
+        # transferring a 100-release list and reduces transient API failures.
+        try:
+            latest = github_json(
+                f"{API_BASE}/repos/{repo}/releases/latest", token
+            )
+            latest_semver = parse_semver(str(latest.get("tag_name", "")))
+            if (
+                not is_prerelease(latest)
+                and latest_semver is not None
+                and latest_semver[0] == major
+            ):
+                asset = find_matching_asset(latest, asset_pattern)
+                if asset is not None:
+                    return latest, asset
+        except FetchError:
+            pass
+
         url = f"{API_BASE}/repos/{repo}/releases?per_page=100"
         releases = github_json(url, token)
         candidates = []
@@ -139,6 +192,17 @@ def resolve_release(
         return release, asset
 
     if version_spec == "latest":
+        try:
+            latest = github_json(
+                f"{API_BASE}/repos/{repo}/releases/latest", token
+            )
+            if not is_prerelease(latest):
+                asset = find_matching_asset(latest, asset_pattern)
+                if asset is not None:
+                    return latest, asset
+        except FetchError:
+            pass
+
         url = f"{API_BASE}/repos/{repo}/releases?per_page=100"
         releases = github_json(url, token)
         for release in releases:
@@ -189,35 +253,68 @@ def download_public_asset(url: str, output_path: Path) -> None:
     """Download a public GitHub release asset with redirect support."""
     # Tool releases (Frida, Apktool, APKEditor) are public. Omitting the API
     # token on the cross-host redirect avoids an AWS signed-URL signature clash.
-    request = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/octet-stream",
-            "User-Agent": USER_AGENT,
-        },
-    )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = output_path.with_name(output_path.name + ".part")
-    try:
-        with urllib.request.urlopen(request, timeout=180) as response, part_path.open(
-            "wb"
-        ) as sink:
-            total = 0
-            while True:
-                chunk = response.read(1024 * 1024)
-                if not chunk:
-                    break
-                sink.write(chunk)
-                total += len(chunk)
-        if part_path.stat().st_size == 0:
-            raise FetchError(f"Downloaded asset is empty: {url}")
-        os.replace(part_path, output_path)
-    except Exception:
+    last_error = f"Download failed for {url}"
+
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
         try:
-            part_path.unlink()
-        except FileNotFoundError:
+            part_path.unlink(missing_ok=True)
+        except OSError:
             pass
-        raise
+
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/octet-stream",
+                "User-Agent": USER_AGENT,
+            },
+        )
+        try:
+            with urllib.request.urlopen(
+                request, timeout=180
+            ) as response, part_path.open("wb") as sink:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    sink.write(chunk)
+            if part_path.stat().st_size == 0:
+                raise ConnectionError("Downloaded asset is empty")
+            os.replace(part_path, output_path)
+            return
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            last_error = f"HTTP {exc.code} downloading {url}: {body[:300]}"
+            if exc.code < 500 or attempt == DOWNLOAD_ATTEMPTS:
+                break
+            log(
+                f"Asset download HTTP {exc.code}; "
+                f"retry {attempt}/{DOWNLOAD_ATTEMPTS - 1}"
+            )
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            http.client.IncompleteRead,
+            OSError,
+        ) as exc:
+            reason = getattr(exc, "reason", exc)
+            last_error = f"Download failed for {url}: {reason}"
+            if attempt == DOWNLOAD_ATTEMPTS:
+                break
+            log(
+                f"Asset download failed ({reason}); "
+                f"retry {attempt}/{DOWNLOAD_ATTEMPTS - 1}"
+            )
+
+        time.sleep(min(30, 2 ** attempt))
+
+    try:
+        part_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    raise FetchError(last_error)
 
 
 def main() -> int:

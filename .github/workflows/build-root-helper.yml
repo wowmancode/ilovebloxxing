@@ -1,0 +1,122 @@
+name: Build Bloxxy Root Helper
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: GitHub Release tag to create or update
+        required: true
+        type: string
+        default: bloxxy-root-helper
+  push:
+    tags:
+      - "root-*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-root-helper-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-root-helper:
+    name: Build Bloxxy Root Helper APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.release_tag || 'bloxxy-root-helper' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android Build-Tools and platform
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$SDK_ROOT" -type f -path '*/bin/sdkmanager' 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo "sdkmanager not found under $SDK_ROOT" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "build-tools;35.0.0" "platforms;android-35"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "${SDK_ROOT}/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+      - name: Prepare optional persistent signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            chmod 600 "$RUNNER_TEMP/release.keystore"
+            echo "BLOXXY_KEYSTORE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "Using persistent keystore from repository secret ANDROID_KEYSTORE_BASE64"
+          else
+            echo "No ANDROID_KEYSTORE_BASE64 secret; a development keystore will be generated"
+          fi
+
+      - name: Build and sign Bloxxy Root Helper APK
+        env:
+          BLOXXY_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          BLOXXY_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          BLOXXY_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          BLOXXY_EMIT_DEV_KEYSTORE: "0"
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/dist/bloxxy-root-helper.apk"
+          ARGS=(--output "$OUT")
+          if [[ -n "${BLOXXY_KEYSTORE:-}" ]]; then
+            ARGS+=(--keystore "$BLOXXY_KEYSTORE")
+          fi
+          bash ./scripts/build_root_helper.sh "${ARGS[@]}"
+          echo "ROOT_HELPER_OUT=${OUT}" >> "$GITHUB_ENV"
+          cat "${OUT}.sha256"
+
+      - name: Publish Bloxxy Root Helper Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="${RELEASE_TAG:?release_tag is required}"
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$ROOT_HELPER_OUT" "${ROOT_HELPER_OUT}.sha256" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" \
+              "$ROOT_HELPER_OUT" "${ROOT_HELPER_OUT}.sha256" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --generate-notes
+          fi
+

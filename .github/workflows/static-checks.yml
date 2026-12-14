@@ -35,8 +35,10 @@ jobs:
         run: |
           set -euo pipefail
           bash -n build_apk.sh
+          bash -n scripts/build_root_helper.sh
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck -S error build_apk.sh
+            shellcheck -S error scripts/build_root_helper.sh
           else
             echo "shellcheck is not installed on this runner; bash -n passed"
           fi
@@ -103,4 +105,33 @@ jobs:
           python3 scripts/prepare_decoded.py --help >/dev/null
           python3 scripts/verify_apk.py --help >/dev/null
           python3 scripts/get_release_asset.py --help >/dev/null
+
+      - name: Validate Android root-helper sources
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          manifest = ET.parse("root-helper/AndroidManifest.xml").getroot()
+          android = "{http://schemas.android.com/apk/res/android}"
+          assert manifest.get("package") == "com.bloxxy.roothelper"
+          assert manifest.get(android + "versionCode") == "1"
+          application = manifest.find("application")
+          assert application is not None
+          activity = application.find("activity")
+          assert activity is not None
+          assert activity.get(android + "exported") == "true"
+
+          strings = ET.parse("root-helper/res/values/strings.xml").getroot()
+          names = [item.get("name") for item in strings.findall("string")]
+          assert "app_name" in names
+          java_source = Path(
+              "root-helper/src/com/bloxxy/roothelper/MainActivity.java"
+          ).read_text(encoding="utf-8")
+          assert "ProcessBuilder" in java_source
+          assert "su" in java_source
+          assert "SYSTEM_ALERT_WINDOW" in java_source
+          print("root-helper Android sources are structurally valid")
+          PY
 

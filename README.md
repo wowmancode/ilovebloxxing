@@ -13,6 +13,7 @@ All build work can run on GitHub-hosted runners. The target `.apkm` is downloade
 ├── .github/
 │   └── workflows/
 │       ├── build-apk.yml
+│       ├── build-root-helper.yml
 │       └── static-checks.yml
 ├── .gitignore
 ├── HOW_TO_EXECUTE_CODE.md
@@ -23,7 +24,18 @@ All build work can run on GitHub-hosted runners. The target `.apkm` is downloade
 ├── frida-gadget.config
 ├── overlay.js
 ├── payload_example.js
+├── root-helper/
+│   ├── AndroidManifest.xml
+│   ├── res/
+│   │   └── values/
+│   │       └── strings.xml
+│   └── src/
+│       └── com/
+│           └── bloxxy/
+│               └── roothelper/
+│                   └── MainActivity.java
 └── scripts/
+    ├── build_root_helper.sh
     ├── get_release_asset.py
     ├── inspect_input.py
     ├── prepare_decoded.py
@@ -110,6 +122,35 @@ To keep a stable signing identity across workflow runs, configure these reposito
 | `ANDROID_KEY_PASSWORD` | Key password |
 
 If `ANDROID_KEYSTORE_BASE64` is set, the workflow decodes it to `$RUNNER_TEMP/release.keystore` with mode `600`, passes it with `--keystore`, and does not upload it. Missing credentials for a supplied keystore hard-fail the build.
+
+## Bloxxy Root Helper
+
+For rooted cloud-phone instances such as Redfinger, `.github/workflows/build-root-helper.yml` builds a standalone `com.bloxxy.roothelper` APK:
+
+- Release: `bloxxy-root-helper`
+- APK: `bloxxy-root-helper.apk`
+
+The helper is pure Java/Android framework code with no native libraries, so it runs on ARM and x86 cloud-phone images, including Android 12. On launch it probes `su`; when Redfinger prompts for root access, grant it.
+
+Controls:
+
+- `Check Root` runs `su -c id` and reports whether UID 0 was obtained.
+- `Grant Roblox Overlay Permission` runs the root `appops` command for `SYSTEM_ALERT_WINDOW`.
+- `Launch Bloxxy Roblox` and `Force Stop Bloxxy Roblox` control `com.roblox.client`.
+- `Write Payload to Roblox` copies the payload editor contents to:
+  - `/data/local/tmp/bloxxy_payload.js` (world-readable)
+  - every `/data/user/*/com.roblox.client/files/payload.js` (owned by the Roblox app UID where possible)
+- `Run Root Command` executes arbitrary shell text through `su -c` and prints stdout/stderr in the app.
+
+The helper does not contain Roblox code and does not execute JavaScript inside Roblox by itself. After writing a payload, launch Bloxxy Roblox, open its `BLOX` overlay, enter `files/payload.js`, and tap `Run File`.
+
+To run the workflow manually:
+
+```bash
+gh workflow run build-root-helper.yml \
+  --repo wowmancode/ilovebloxxing \
+  -f release_tag=bloxxy-root-helper
+```
 
 ## Local prerequisites
 

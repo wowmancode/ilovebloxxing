@@ -32,5 +32,13 @@ jobs:
           find "$RUNNER_TEMP/frida-core" -path '*/lib/gadget/*' -type f -print0 \
             | xargs -0 grep -nH -E 'java|runtime|GADGET_CONFIG|getenv|get_variable' \
             | head -n 260 || true
+          echo "================ ScriptRuntime definition ================"
+          grep -RIn -A 12 -B 4 'enum ScriptRuntime' "$RUNNER_TEMP/frida-core" | head -n 120 || true
+          echo "================ runtime JSON references ================"
+          grep -RIn -E '"runtime"|runtime.*qjs|qjs.*runtime' "$RUNNER_TEMP/frida-core" | head -n 180 || true
+          echo "================ sample gadget JSON files ================"
+          find "$RUNNER_TEMP/frida-core" -type f -name '*.json' -print0 \
+            | xargs -0 grep -nH -E 'interaction|runtime|on_change' \
+            | head -n 180 || true
           true
 

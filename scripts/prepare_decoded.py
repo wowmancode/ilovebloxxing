@@ -41,6 +41,12 @@ ANDROID_ATTR_SPLIT_TYPES = f"{{{ANDROID_NS}}}splitTypes"
 EXPECTED_PACKAGE = "com.roblox.client"
 WRAPPER_APPLICATION = "com.roblox.client.BloxxyApplication"
 OVERLAY_PLACEHOLDER = '"__BLOXXY_DEFAULT_PAYLOAD_UNSET__"'
+DIAGNOSTIC_PLACEHOLDER = '"__BLOXXY_DIAGNOSTIC_MODE__"'
+FORCE_IN_APP_PLACEHOLDER = '"__BLOXXY_FORCE_IN_APP__"'
+BOOTSTRAP_CLASS = "com.roblox.client.BloxxyBootstrap"
+BOOTSTRAP_DESCRIPTOR = "Lcom/roblox/client/BloxxyBootstrap;"
+ABSOLUTE_OVERLAY_DIR = "/data/user/0/com.roblox.client/files"
+ABSOLUTE_OVERLAY_PATH = ABSOLUTE_OVERLAY_DIR + "/bloxxy_overlay.js"
 PATCH_MARKER = "BLOXXY_INJECT_LOAD_LIBRARY"
 GADGET_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
 
@@ -242,8 +248,99 @@ def descriptor_for_class(class_name: str) -> str:
     return "L" + class_name.replace(".", "/") + ";"
 
 
+def escape_smali_string(value: str) -> str:
+    """Encode text as a safe single-line smali string literal body."""
+    out: list[str] = []
+    for char in value:
+        code = ord(char)
+        if char == "\\":
+            out.append("\\\\")
+        elif char == '"':
+            out.append('\\"')
+        elif char == "\n":
+            out.append("\\n")
+        elif char == "\r":
+            out.append("\\r")
+        elif char == "\t":
+            out.append("\\t")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\u{code:04x}")
+        elif code <= 0xFFFF:
+            out.append(char if code <= 0x7E else f"\\u{code:04x}")
+        else:
+            code -= 0x10000
+            high = 0xD800 + (code >> 10)
+            low = 0xDC00 + (code & 0x3FF)
+            out.append(f"\\u{high:04x}\\u{low:04x}")
+    return "".join(out)
+
+
+def create_overlay_writer_class(smali_dir: Path, overlay_text: str) -> Path:
+    """Emit a helper class that writes the rendered overlay before Gadget loads.
+
+    Gadget config files cannot interpolate the per-install native library path.
+    This helper writes the overlay to the primary user's app-private files
+    directory and the config uses that absolute path, removing any dependency
+    on Gadget's relative script-path resolution.
+    """
+    relative_path = Path(*BOOTSTRAP_CLASS.split(".")).with_suffix(".smali")
+    target = smali_dir / relative_path
+    if target.exists():
+        raise PrepareError(
+            f"Cannot create overlay bootstrap class {BOOTSTRAP_CLASS}: "
+            f"class already exists at {target}"
+        )
+
+    escaped_overlay = escape_smali_string(overlay_text)
+    escaped_dir = escape_smali_string(ABSOLUTE_OVERLAY_DIR)
+    escaped_path = escape_smali_string(ABSOLUTE_OVERLAY_PATH)
+    smali = f"""\
+.class public final {BOOTSTRAP_DESCRIPTOR}
+.super Ljava/lang/Object;
+.source "BloxxyBootstrap.java"
+
+.method public static prepareOverlay()V
+    .locals 5
+    .prologue
+    :try_start_0
+    new-instance v0, Ljava/io/File;
+    const-string v1, "{escaped_dir}"
+    invoke-direct {{v0, v1}}, Ljava/io/File;-><init>(Ljava/lang/String;)V
+    invoke-virtual {{v0}}, Ljava/io/File;->exists()Z
+    move-result v2
+    if-nez v2, :cond_0
+    invoke-virtual {{v0}}, Ljava/io/File;->mkdirs()Z
+    :cond_0
+    new-instance v0, Ljava/io/File;
+    const-string v1, "{escaped_path}"
+    invoke-direct {{v0, v1}}, Ljava/io/File;-><init>(Ljava/lang/String;)V
+    new-instance v2, Ljava/io/FileOutputStream;
+    invoke-direct {{v2, v0}}, Ljava/io/FileOutputStream;-><init>(Ljava/io/File;)V
+    const-string v1, "{escaped_overlay}"
+    const-string v3, "UTF-8"
+    invoke-virtual {{v1, v3}}, Ljava/lang/String;->getBytes(Ljava/lang/String;)[B
+    move-result-object v1
+    invoke-virtual {{v2, v1}}, Ljava/io/FileOutputStream;->write([B)V
+    invoke-virtual {{v2}}, Ljava/io/FileOutputStream;->flush()V
+    invoke-virtual {{v2}}, Ljava/io/FileOutputStream;->close()V
+    :try_end_0
+    .catch Ljava/lang/Throwable; {{:try_start_0 .. :try_end_0}} :catch_0
+    return-void
+    :catch_0
+    move-exception v0
+    return-void
+.end method
+"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(smali, encoding="utf-8")
+    return target
+
+
 def create_wrapper_application(
-    decoded_dir: Path, class_name: str, gadget_name: str
+    decoded_dir: Path,
+    class_name: str,
+    gadget_name: str,
+    bootstrap_descriptor: str | None = None,
 ) -> tuple[Path, str]:
     smali_dirs = smali_directories(decoded_dir)
     if not smali_dirs:
@@ -262,6 +359,11 @@ def create_wrapper_application(
     target = smali_dirs[0] / relative_path
     target.parent.mkdir(parents=True, exist_ok=True)
     descriptor = descriptor_for_class(class_name)
+    helper_call = (
+        f"    invoke-static {{}}, {bootstrap_descriptor}->prepareOverlay()V\n"
+        if bootstrap_descriptor
+        else ""
+    )
     smali = f"""\
 .class public {descriptor}
 .super Landroid/app/Application;
@@ -275,6 +377,7 @@ def create_wrapper_application(
 
 .method static constructor <clinit>()V
     .locals 1
+{helper_call}\
     # {PATCH_MARKER}
     const-string v0, "{gadget_name}"
     invoke-static {{v0}}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V
@@ -333,7 +436,11 @@ def _first_instruction_index(
     return index
 
 
-def patch_application_smali(smali_path: Path, gadget_name: str) -> dict[str, Any]:
+def patch_application_smali(
+    smali_path: Path,
+    gadget_name: str,
+    bootstrap_descriptor: str | None = None,
+) -> dict[str, Any]:
     source = smali_path.read_text(encoding="utf-8")
     if PATCH_MARKER in source:
         raise PrepareError(
@@ -353,11 +460,18 @@ def patch_application_smali(smali_path: Path, gadget_name: str) -> dict[str, Any
             f"{smali_path} contains multiple <clinit> declarations; refusing to guess"
         )
 
-    injection = [
-        f"    # {PATCH_MARKER}",
-        f'    const-string v0, "{gadget_name}"',
-        "    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V",
-    ]
+    injection: list[str] = []
+    if bootstrap_descriptor:
+        injection.append(
+            f"    invoke-static {{}}, {bootstrap_descriptor}->prepareOverlay()V"
+        )
+    injection.extend(
+        [
+            f"    # {PATCH_MARKER}",
+            f'    const-string v0, "{gadget_name}"',
+            "    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V",
+        ]
+    )
     clinit_created = False
 
     if header_indices:
@@ -428,6 +542,12 @@ def patch_application_smali(smali_path: Path, gadget_name: str) -> dict[str, Any
     if f'const-string v0, "{gadget_name}"' not in patched:
         raise PrepareError(
             f"Internal error: gadget name {gadget_name!r} missing from {smali_path}"
+        )
+    if bootstrap_descriptor and (
+        f"{bootstrap_descriptor}->prepareOverlay()V" not in patched
+    ):
+        raise PrepareError(
+            f"Internal error: overlay bootstrap call missing from {smali_path}"
         )
 
     smali_path.write_text(patched, encoding="utf-8")
@@ -500,7 +620,13 @@ def ensure_do_not_compress_so(apktool_yml_path: Path) -> bool:
     return True
 
 
-def render_overlay(overlay_path: Path, payload_path: Path, output_path: Path) -> tuple[int, int]:
+def render_overlay(
+    overlay_path: Path,
+    payload_path: Path,
+    output_path: Path,
+    diagnostic: bool = False,
+    in_app_overlay: bool = False,
+) -> tuple[int, int, str]:
     overlay_text = overlay_path.read_text(encoding="utf-8")
     payload_text = payload_path.read_text(encoding="utf-8")
     if OVERLAY_PLACEHOLDER not in overlay_text:
@@ -528,13 +654,45 @@ def render_overlay(overlay_path: Path, payload_path: Path, output_path: Path) ->
     ):
         raise PrepareError("Failed to embed payload_example.js into overlay.js")
 
+    switch_values = [
+        (
+            DIAGNOSTIC_PLACEHOLDER,
+            json.dumps("true" if diagnostic else "false"),
+            "diagnostic mode",
+        ),
+        (
+            FORCE_IN_APP_PLACEHOLDER,
+            json.dumps("true" if in_app_overlay else "false"),
+            "in-app overlay mode",
+        ),
+    ]
+    for placeholder, replacement, label in switch_values:
+        switch_index = rendered.find(placeholder)
+        if switch_index < 0:
+            raise PrepareError(
+                f"overlay template {overlay_path} does not contain {placeholder!r} "
+                f"for {label}"
+            )
+        rendered = (
+            rendered[:switch_index]
+            + replacement
+            + rendered[switch_index + len(placeholder) :]
+        )
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(rendered, encoding="utf-8")
-    return len(rendered.encode("utf-8")), len(payload_text.encode("utf-8"))
+    return (
+        len(rendered.encode("utf-8")),
+        len(payload_text.encode("utf-8")),
+        rendered,
+    )
 
 
 def render_gadget_config(
-    config_path: Path, output_path: Path, gadget_name: str
+    config_path: Path,
+    output_path: Path,
+    gadget_name: str,
+    absolute_overlay: bool = False,
 ) -> dict[str, Any]:
     try:
         config = json.loads(config_path.read_text(encoding="utf-8"))
@@ -571,7 +729,11 @@ def render_gadget_config(
         raise PrepareError("Gadget config must contain an 'interaction' object")
     interaction_type = interaction.get("type")
     if interaction_type == "script":
-        interaction["path"] = f"lib{gadget_name}.overlay.so"
+        interaction["path"] = (
+            ABSOLUTE_OVERLAY_PATH
+            if absolute_overlay
+            else f"lib{gadget_name}.overlay.so"
+        )
         interaction["on_change"] = "reload"
     elif interaction_type == "listen":
         address = interaction.get("address")
@@ -616,6 +778,9 @@ def main() -> int:
     parser.add_argument("--report", required=True)
     parser.add_argument("--merged-splits", action="store_true")
     parser.add_argument("--debuggable", action="store_true")
+    parser.add_argument("--diagnostic", action="store_true")
+    parser.add_argument("--in-app-overlay", action="store_true")
+    parser.add_argument("--absolute-overlay", action="store_true")
     args = parser.parse_args()
 
     try:
@@ -634,25 +799,55 @@ def main() -> int:
         )
         application_class = manifest_info["application_class"]
 
+        overlay_bytes, payload_bytes, rendered_overlay_text = render_overlay(
+            Path(args.overlay),
+            Path(args.payload),
+            Path(args.overlay_out),
+            args.diagnostic,
+            args.in_app_overlay,
+        )
+        rendered_config = render_gadget_config(
+            Path(args.config),
+            Path(args.config_out),
+            args.gadget_name,
+            args.absolute_overlay,
+        )
+        config_type = rendered_config["interaction"]["type"]
+        use_absolute_overlay = args.absolute_overlay and config_type == "script"
+        bootstrap_descriptor = BOOTSTRAP_DESCRIPTOR if use_absolute_overlay else None
+        bootstrap_smali: Path | None = None
+
         if manifest_info["create_wrapper"]:
+            smali_dirs = smali_directories(decoded_dir)
+            if not smali_dirs:
+                raise PrepareError(
+                    "Decoded APK has no smali directory; cannot synthesize an Application class"
+                )
+            if use_absolute_overlay:
+                bootstrap_smali = create_overlay_writer_class(
+                    smali_dirs[0], rendered_overlay_text
+                )
             smali_path, dex_dir = create_wrapper_application(
-                decoded_dir, application_class, args.gadget_name
+                decoded_dir,
+                application_class,
+                args.gadget_name,
+                bootstrap_descriptor,
             )
             smali_patch = {"path": str(smali_path), "clinit_created": True}
             application_class_created = True
         else:
             smali_dir, smali_path = find_application_smali(decoded_dir, application_class)
             dex_dir = smali_dir.name
-            smali_patch = patch_application_smali(smali_path, args.gadget_name)
+            if use_absolute_overlay:
+                bootstrap_smali = create_overlay_writer_class(
+                    smali_dir, rendered_overlay_text
+                )
+            smali_patch = patch_application_smali(
+                smali_path, args.gadget_name, bootstrap_descriptor
+            )
             application_class_created = False
 
         do_not_compress_added = ensure_do_not_compress_so(decoded_dir / "apktool.yml")
-        overlay_bytes, payload_bytes = render_overlay(
-            Path(args.overlay), Path(args.payload), Path(args.overlay_out)
-        )
-        rendered_config = render_gadget_config(
-            Path(args.config), Path(args.config_out), args.gadget_name
-        )
 
         report = {
             "ok": True,
@@ -666,6 +861,16 @@ def main() -> int:
             "gadget_name": args.gadget_name,
             "config_interaction_type": rendered_config["interaction"]["type"],
             "config_interaction": rendered_config["interaction"],
+            "overlay_mode": (
+                "absolute_internal" if use_absolute_overlay else "relative_bundled"
+            ),
+            "overlay_path": rendered_config["interaction"].get("path"),
+            "diagnostic": args.diagnostic,
+            "force_in_app": args.in_app_overlay,
+            "bootstrap_class": BOOTSTRAP_CLASS if use_absolute_overlay else None,
+            "bootstrap_smali": (
+                str(bootstrap_smali) if bootstrap_smali is not None else None
+            ),
             "permissions": manifest_info["permissions"],
             "extract_native_libs": manifest_info["extract_native_libs"],
             "debuggable": manifest_info["debuggable"],

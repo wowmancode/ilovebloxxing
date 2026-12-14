@@ -48,6 +48,26 @@ on:
         required: false
         type: boolean
         default: false
+      diagnostic:
+        description: Show startup diagnostic Toasts from the overlay
+        required: false
+        type: boolean
+        default: false
+      in_app_overlay:
+        description: Attach the console inside the Roblox Activity window instead of using SYSTEM_ALERT_WINDOW
+        required: false
+        type: boolean
+        default: false
+      absolute_overlay:
+        description: Write overlay.js to the primary user's app-private files directory before Gadget loads
+        required: false
+        type: boolean
+        default: false
+      build_label:
+        description: Optional filename label for this build, for example redfinger
+        required: false
+        type: string
+        default: ""
       release_tag:
         description: GitHub Release tag to create/update; clear it to use an Actions artifact instead
         required: false
@@ -79,6 +99,10 @@ jobs:
       NO_ARMV7: ${{ github.event.inputs.no_armv7 || 'false' }}
       RENAME_GADGET: ${{ github.event.inputs.rename_gadget || 'false' }}
       LISTEN_MODE: ${{ github.event.inputs.listen_mode || 'false' }}
+      DIAGNOSTIC: ${{ github.event.inputs.diagnostic || 'false' }}
+      IN_APP_OVERLAY: ${{ github.event.inputs.in_app_overlay || 'false' }}
+      ABSOLUTE_OVERLAY: ${{ github.event.inputs.absolute_overlay || 'false' }}
+      BUILD_LABEL: ${{ github.event.inputs.build_label || '' }}
       RELEASE_TAG: ${{ github.event.inputs.release_tag || '' }}
 
     steps:
@@ -182,6 +206,26 @@ jobs:
             xz -dc "$TOOLS/frida-arm.so.xz" > "$TOOLS/frida-arm.so"
           fi
 
+          if python3 scripts/get_release_asset.py \
+            --repo frida/frida \
+            --version "$RESOLVED_FRIDA" \
+            --asset "^frida-gadget-${RESOLVED_FRIDA}-android-x86_64\\.so\\.xz$" \
+            --output "$TOOLS/frida-x86_64.so.xz"; then
+            xz -dc "$TOOLS/frida-x86_64.so.xz" > "$TOOLS/frida-x86_64.so"
+          else
+            echo "x86_64 Gadget is not present in Frida ${RESOLVED_FRIDA}; required only if the target APK contains lib/x86_64" >&2
+          fi
+
+          if python3 scripts/get_release_asset.py \
+            --repo frida/frida \
+            --version "$RESOLVED_FRIDA" \
+            --asset "^frida-gadget-${RESOLVED_FRIDA}-android-x86\\.so\\.xz$" \
+            --output "$TOOLS/frida-x86.so.xz"; then
+            xz -dc "$TOOLS/frida-x86.so.xz" > "$TOOLS/frida-x86.so"
+          else
+            echo "x86 Gadget is not present in Frida ${RESOLVED_FRIDA}; required only if the target APK contains lib/x86" >&2
+          fi
+
           ls -lh "$TOOLS"
           {
             echo "FRIDA_VERSION_RESOLVED=${RESOLVED_FRIDA}"
@@ -255,16 +299,22 @@ jobs:
           if [[ "$LISTEN_MODE" == "true" ]]; then
             MODE="listen"
           fi
+          NAME_LABEL="$SAFE_REF"
+          if [[ -n "$BUILD_LABEL" ]]; then
+            NAME_LABEL="${BUILD_LABEL//[^A-Za-z0-9._-]/_}"
+          fi
           # Stable per-ref/mode filename so a rolling release such as
           # bloxxy-build replaces its previous APK with --clobber instead of
           # accumulating one large asset per workflow run.
-          OUT="$GITHUB_WORKSPACE/dist/roblox-bloxxy-${SAFE_REF}-${MODE}.apk"
+          OUT="$GITHUB_WORKSPACE/dist/roblox-bloxxy-${NAME_LABEL}-${MODE}.apk"
 
           ARGS=(
             --input "$APK_INPUT"
             --output "$OUT"
             --work-dir "$RUNNER_TEMP/bloxxy-work-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
             --gadget-arm64 "$RUNNER_TEMP/bloxxy-tools/frida-arm64.so"
+            --gadget-x86_64 "$RUNNER_TEMP/bloxxy-tools/frida-x86_64.so"
+            --gadget-x86 "$RUNNER_TEMP/bloxxy-tools/frida-x86.so"
             --apktool "$RUNNER_TEMP/bloxxy-tools/apktool.jar"
             --apkeditor "$RUNNER_TEMP/bloxxy-tools/APKEditor.jar"
           )
@@ -283,6 +333,15 @@ jobs:
           fi
           if [[ "$LISTEN_MODE" == "true" ]]; then
             ARGS+=(--listen)
+          fi
+          if [[ "$DIAGNOSTIC" == "true" ]]; then
+            ARGS+=(--diagnostic)
+          fi
+          if [[ "$IN_APP_OVERLAY" == "true" ]]; then
+            ARGS+=(--in-app-overlay)
+          fi
+          if [[ "$ABSOLUTE_OVERLAY" == "true" ]]; then
+            ARGS+=(--absolute-overlay)
           fi
           if [[ -n "${BLOXXY_KEYSTORE:-}" ]]; then
             ARGS+=(--keystore "$BLOXXY_KEYSTORE")

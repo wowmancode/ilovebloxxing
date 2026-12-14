@@ -85,6 +85,35 @@ adb shell monkey -p com.roblox.client -c android.intent.category.LAUNCHER 1
 
 If the automatic `ACTION_MANAGE_OVERLAY_PERMISSION` intent no-ops, the overlay script still polls every second. Grant the permission manually, return to Roblox without killing the process, and the overlay attaches when the poll observes the change.
 
+## Cloud phone / Redfinger: no ADB and no visible button
+
+Some cloud-phone images hide `TYPE_APPLICATION_OVERLAY` windows or do not grant `SYSTEM_ALERT_WINDOW` reliably. The pipeline supports a no-ADB, no-overlay-window variant that attaches the console directly inside the Roblox Activity with `Activity.addContentView`.
+
+Dispatch a diagnostic build:
+
+```bash
+gh workflow run build-apk.yml \
+  --repo wowmancode/ilovebloxxing \
+  -f apkm_url='https://github.com/wowmancode/ilovebloxxing/releases/download/bloxxy/com.roblox.client_2.749.1427-24086_3arch_4ad3c134cec29bbbf7c4178b3cdb71f6_apkmirror.com.apkm' \
+  -f frida_version=latest-major:17 \
+  -f in_app_overlay=true \
+  -f diagnostic=true \
+  -f absolute_overlay=true \
+  -f build_label=redfinger \
+  -f release_tag=bloxxy-redfinger
+```
+
+Install the resulting APK after uninstalling the previous repackaged build. With `diagnostic=true`, visible Toasts report the stages:
+
+- `Bloxxy: script loaded`
+- `Bloxxy: permission granted` or `Bloxxy: permission not granted`
+- `Bloxxy: in-app fallback: forced in-app mode`
+- `Bloxxy: in-app button attached`
+
+If the first Toast appears, Gadget and the overlay script are running; if the final Toast appears, the `BLOX` button is attached inside the game window and does not depend on `Display over other apps`.
+
+If no `Bloxxy:` Toast appears at all, the script did not load. Check that the installed APK was built with all target ABIs injected (`arm64-v8a`, `armeabi-v7a`, and `x86_64`/`x86` when present), and use `absolute_overlay=true` so the script path does not depend on Gadget's relative-path resolution.
+
 ## `ACTION_MANAGE_OVERLAY_PERMISSION` opens nothing
 
 Android 17 may tighten background activity starts or change how special-access screens are routed.
@@ -141,7 +170,7 @@ The report must show:
 
 Fallbacks:
 
-1. If `primaryCpuAbi` is `x86` or `x86_64`, this ARM-only pipeline cannot load the included Roblox/Gadget ABIs. Build for an arm64-v8a or armeabi-v7a device.
+1. If `primaryCpuAbi` is `x86` or `x86_64`, verify that the target `.apkm` included that ABI split and that the build log lists it in `Injected libfrida-gadget.so ... into:`. The current pipeline injects x86 and x86_64 Gadgets automatically when those directories are present.
 
 2. If the app has `primaryCpuAbi=arm64-v8a` but the APK is missing `lib/arm64-v8a`, the input split set was incomplete. Re-run from the original `.apkm` with APKEditor enabled; do not pass a lone `base.apk`.
 
@@ -511,6 +540,8 @@ frida -H 127.0.0.1:27183 -l payload_example.js Gadget
 | Background activity start to Settings is throttled | Wait until Roblox is foregrounded, use the overlay's `Grant Permission` button, or run `adb shell am start -a android.settings.action.MANAGE_OVERLAY_PERMISSION -d package:com.roblox.client`. |
 | App cannot read `/data/local/tmp` even with `0644` | Use the overlay text field, stream through `run-as` into `files/payload.js` on a debuggable build, or attach via listen mode. |
 | New overlay window flags are required | Keep `TYPE_APPLICATION_OVERLAY`, collapse with `FLAG_NOT_FOCUSABLE`, and check logcat for `WindowManager` or `SecurityException`. The collapsed button and expanded panel already toggle focusability dynamically. |
+| Cloud phone or Roblox hides overlay windows | Use the automatic in-Activity fallback or rebuild with `in_app_overlay=true`; add `diagnostic=true` for visible no-ADB stage Toasts. |
+| `primaryCpuAbi` is x86_64 or x86 | Rebuild with the updated workflow so Frida Gadget is injected into the x86_64/x86 library directory present in the merged APK. |
 | Sideload is blocked by Advanced Protection | On an unmanaged device you own, temporarily disable Advanced Protection, install, then re-enable it. |
 | Play Store auto-update replaces or conflicts with the APK | Disable auto-update for Roblox and use the same signing keystore for every repackaged build. |
 | Play Store signature verification conflicts with the rebuild | Uninstall the Play Store copy before installing the instrumented APK; keep the store version on a different device or user. |

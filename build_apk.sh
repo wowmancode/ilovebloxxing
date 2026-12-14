@@ -56,6 +56,10 @@ Required Gadget binaries (unless prepared in tools/):
   --gadget-arm PATH        Android arm (armeabi-v7a) Gadget when armv7 is built.
                            Fallback paths: tools/frida-gadget-arm.so and
                            tools/frida-arm.so.
+  --gadget-x86_64 PATH     Android x86_64 Gadget. Required when the input APK
+                           contains lib/x86_64. Fallback: tools/frida-gadget-x86_64.so.
+  --gadget-x86 PATH        Android x86 Gadget. Required when the input APK
+                           contains lib/x86. Fallback: tools/frida-gadget-x86.so.
 
 Requested feature flags:
   --keystore PATH          Existing keystore. Passwords come from environment:
@@ -68,6 +72,12 @@ Requested feature flags:
   --rename-gadget          Rename libfrida-gadget.so to libbloxxcore.so (or the
                            value of RENAMED_GADGET_NAME), and update SMALI,
                            config, overlay path, and verification accordingly.
+  --in-app-overlay         Force the console button inside the Roblox Activity
+                           window instead of using TYPE_APPLICATION_OVERLAY.
+  --diagnostic             Enable startup diagnostic Toasts in the overlay.
+  --absolute-overlay       Write the rendered overlay to the primary user's
+                           app-private files directory before Gadget loads and
+                           point the script-mode config at that absolute path.
 
 Additional options:
   --output PATH            Final signed APK (default: dist/roblox-bloxxy.apk).
@@ -107,6 +117,8 @@ RENAME_GADGET=0
 GADGET_NAME="${GADGET_NAME:-frida-gadget}"
 GADGET_ARM64="${GADGET_ARM64:-}"
 GADGET_ARM="${GADGET_ARM:-}"
+GADGET_X86_64="${GADGET_X86_64:-}"
+GADGET_X86="${GADGET_X86:-}"
 APKEDITOR_JAR="${APKEDITOR_JAR:-}"
 APKTOOL_JAR="${APKTOOL_JAR:-}"
 CONFIG_FILE="$ROOT_DIR/frida-gadget.config"
@@ -114,6 +126,9 @@ CONFIG_EXPLICIT=0
 OVERLAY_FILE="$ROOT_DIR/overlay.js"
 PAYLOAD_FILE="$ROOT_DIR/payload_example.js"
 LISTEN_MODE=0
+IN_APP_OVERLAY=0
+DIAGNOSTIC_MODE=0
+ABSOLUTE_OVERLAY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -164,6 +179,16 @@ while [[ $# -gt 0 ]]; do
       GADGET_ARM="$2"
       shift 2
       ;;
+    --gadget-x86_64)
+      [[ $# -ge 2 ]] || die "--gadget-x86_64 requires a path"
+      GADGET_X86_64="$2"
+      shift 2
+      ;;
+    --gadget-x86)
+      [[ $# -ge 2 ]] || die "--gadget-x86 requires a path"
+      GADGET_X86="$2"
+      shift 2
+      ;;
     --apkeditor)
       [[ $# -ge 2 ]] || die "--apkeditor requires a path"
       APKEDITOR_JAR="$2"
@@ -182,6 +207,18 @@ while [[ $# -gt 0 ]]; do
       ;;
     --listen)
       LISTEN_MODE=1
+      shift
+      ;;
+    --in-app-overlay)
+      IN_APP_OVERLAY=1
+      shift
+      ;;
+    --diagnostic)
+      DIAGNOSTIC_MODE=1
+      shift
+      ;;
+    --absolute-overlay)
+      ABSOLUTE_OVERLAY=1
       shift
       ;;
     --overlay)
@@ -497,6 +534,15 @@ fi
 if (( DEBUGGABLE )); then
   PREPARE_CMD+=(--debuggable)
 fi
+if (( IN_APP_OVERLAY )); then
+  PREPARE_CMD+=(--in-app-overlay)
+fi
+if (( DIAGNOSTIC_MODE )); then
+  PREPARE_CMD+=(--diagnostic)
+fi
+if (( ABSOLUTE_OVERLAY )); then
+  PREPARE_CMD+=(--absolute-overlay)
+fi
 
 note "Patching manifest, Application entry point, Gadget config, and overlay..."
 "${PREPARE_CMD[@]}" || die "Decoded APK preparation failed"
@@ -514,6 +560,82 @@ note "Application class: $APPLICATION_CLASS (dex dir: $DEX_DIR); Gadget mode: $C
 # -----------------------------------------------------------------------------
 # 5. Resolve Gadget sources and required ABI directories
 # -----------------------------------------------------------------------------
+
+# Establish the arm ABI set required by the task before resolving any files.
+REQUIRED_ABIS=(arm64-v8a)
+if (( !NO_ARMV7 )); then
+  REQUIRED_ABIS+=(armeabi-v7a)
+fi
+
+for abi in "${REQUIRED_ABIS[@]}"; do
+  if [[ ! -d "$DECODED_DIR/lib/$abi" ]]; then
+    if [[ "$abi" == "armeabi-v7a" ]]; then
+      die "Merged APK has no lib/armeabi-v7a directory. The input may omit that ABI split; rebuild with --no-armv7 to intentionally emit an arm64-only APK."
+    else
+      die "Merged APK has no lib/arm64-v8a directory. Verify that the .apkm contains split_config.arm64_v8a.apk and that APKEditor merged every split."
+    fi
+  fi
+done
+
+# The target "3arch" bundle can also contain x86_64 and/or x86. If those
+# directories exist, Gadget must be injected there too; otherwise an x86 cloud
+# phone would load Roblox's original x86 libraries and never start our script.
+OPTIONAL_ABIS=()
+if [[ -d "$DECODED_DIR/lib/x86_64" ]]; then
+  OPTIONAL_ABIS+=(x86_64)
+fi
+if [[ -d "$DECODED_DIR/lib/x86" ]]; then
+  OPTIONAL_ABIS+=(x86)
+fi
+if [[ -d "$DECODED_DIR/lib" ]]; then
+  for abi_dir in "$DECODED_DIR"/lib/*; do
+    [[ -d "$abi_dir" ]] || continue
+    abi_name="$(basename -- "$abi_dir")"
+    case "$abi_name" in
+      arm64-v8a|armeabi-v7a|x86_64|x86)
+        ;;
+      *)
+        die "Unsupported ABI directory lib/$abi_name in the merged APK. Refusing to produce an APK with an uninstrumented ABI."
+        ;;
+    esac
+  done
+fi
+if (( ${#OPTIONAL_ABIS[@]} > 0 )); then
+  for abi in "${OPTIONAL_ABIS[@]}"; do
+    REQUIRED_ABIS+=("$abi")
+  done
+fi
+
+has_optional_abi() {
+  local needle="$1"
+  local candidate
+  if (( ${#OPTIONAL_ABIS[@]} == 0 )); then
+    return 1
+  fi
+  for candidate in "${OPTIONAL_ABIS[@]}"; do
+    if [[ "$candidate" == "$needle" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+prepare_gadget() {
+  local source_path="$1"
+  local destination_path="$2"
+  case "$source_path" in
+    *.xz)
+      "$PYTHON_BIN" -c 'import lzma, shutil, sys; src=lzma.open(sys.argv[1], "rb"); dst=open(sys.argv[2], "wb"); shutil.copyfileobj(src, dst, 1024*1024); dst.close(); src.close()' "$source_path" "$destination_path"
+      ;;
+    *.gz)
+      "$PYTHON_BIN" -c 'import gzip, shutil, sys; src=gzip.open(sys.argv[1], "rb"); dst=open(sys.argv[2], "wb"); shutil.copyfileobj(src, dst, 1024*1024); dst.close(); src.close()' "$source_path" "$destination_path"
+      ;;
+    *)
+      cp -- "$source_path" "$destination_path"
+      ;;
+  esac
+  [[ -s "$destination_path" ]] || die "Prepared Gadget is empty: $destination_path"
+}
 
 if [[ -z "$GADGET_ARM64" ]]; then
   for candidate in "$ROOT_DIR/tools/frida-gadget-arm64.so" "$ROOT_DIR/tools/frida-arm64.so"; do
@@ -543,22 +665,35 @@ if (( !NO_ARMV7 )); then
   [[ -f "$GADGET_ARM" ]] || die "arm32 Gadget file not found: $GADGET_ARM"
 fi
 
-prepare_gadget() {
-  local source_path="$1"
-  local destination_path="$2"
-  case "$source_path" in
-    *.xz)
-      "$PYTHON_BIN" -c 'import lzma, shutil, sys; src=lzma.open(sys.argv[1], "rb"); dst=open(sys.argv[2], "wb"); shutil.copyfileobj(src, dst, 1024*1024); dst.close(); src.close()' "$source_path" "$destination_path"
-      ;;
-    *.gz)
-      "$PYTHON_BIN" -c 'import gzip, shutil, sys; src=gzip.open(sys.argv[1], "rb"); dst=open(sys.argv[2], "wb"); shutil.copyfileobj(src, dst, 1024*1024); dst.close(); src.close()' "$source_path" "$destination_path"
-      ;;
-    *)
-      cp -- "$source_path" "$destination_path"
-      ;;
-  esac
-  [[ -s "$destination_path" ]] || die "Prepared Gadget is empty: $destination_path"
-}
+if has_optional_abi "x86_64"; then
+  if [[ -z "$GADGET_X86_64" ]]; then
+    for candidate in "$ROOT_DIR/tools/frida-gadget-x86_64.so" "$ROOT_DIR/tools/frida-x86_64.so"; do
+      if [[ -f "$candidate" ]]; then
+        GADGET_X86_64="$candidate"
+        break
+      fi
+    done
+  fi
+  if [[ -z "$GADGET_X86_64" ]]; then
+    die "Merged APK contains lib/x86_64 but no x86_64 Gadget was supplied. Pass --gadget-x86_64 /path/to/frida-gadget-<version>-android-x86_64.so(.xz); the GitHub Actions workflow downloads it automatically."
+  fi
+  [[ -f "$GADGET_X86_64" ]] || die "x86_64 Gadget file not found: $GADGET_X86_64"
+fi
+
+if has_optional_abi "x86"; then
+  if [[ -z "$GADGET_X86" ]]; then
+    for candidate in "$ROOT_DIR/tools/frida-gadget-x86.so" "$ROOT_DIR/tools/frida-x86.so"; do
+      if [[ -f "$candidate" ]]; then
+        GADGET_X86="$candidate"
+        break
+      fi
+    done
+  fi
+  if [[ -z "$GADGET_X86" ]]; then
+    die "Merged APK contains lib/x86 but no x86 Gadget was supplied. Pass --gadget-x86 /path/to/frida-gadget-<version>-android-x86.so(.xz); the GitHub Actions workflow downloads it automatically."
+  fi
+  [[ -f "$GADGET_X86" ]] || die "x86 Gadget file not found: $GADGET_X86"
+fi
 
 GADGET_ARM64_SO="$WORK_DIR/gadget-arm64.so"
 prepare_gadget "$GADGET_ARM64" "$GADGET_ARM64_SO"
@@ -569,20 +704,17 @@ if (( !NO_ARMV7 )); then
   prepare_gadget "$GADGET_ARM" "$GADGET_ARM_SO"
 fi
 
-REQUIRED_ABIS=(arm64-v8a)
-if (( !NO_ARMV7 )); then
-  REQUIRED_ABIS+=(armeabi-v7a)
+GADGET_X86_64_SO=""
+if has_optional_abi "x86_64"; then
+  GADGET_X86_64_SO="$WORK_DIR/gadget-x86_64.so"
+  prepare_gadget "$GADGET_X86_64" "$GADGET_X86_64_SO"
 fi
 
-for abi in "${REQUIRED_ABIS[@]}"; do
-  if [[ ! -d "$DECODED_DIR/lib/$abi" ]]; then
-    if [[ "$abi" == "armeabi-v7a" ]]; then
-      die "Merged APK has no lib/armeabi-v7a directory. The input may omit that ABI split; rebuild with --no-armv7 to intentionally emit an arm64-only APK."
-    else
-      die "Merged APK has no lib/arm64-v8a directory. Verify that the .apkm contains split_config.arm64_v8a.apk and that APKEditor merged every split."
-    fi
-  fi
-done
+GADGET_X86_SO=""
+if has_optional_abi "x86"; then
+  GADGET_X86_SO="$WORK_DIR/gadget-x86.so"
+  prepare_gadget "$GADGET_X86" "$GADGET_X86_SO"
+fi
 
 # -----------------------------------------------------------------------------
 # 6. Inject Gadget, config, and overlay into every required ABI
@@ -606,6 +738,12 @@ for abi in "${REQUIRED_ABIS[@]}"; do
       ;;
     armeabi-v7a)
       gadget_source="$GADGET_ARM_SO"
+      ;;
+    x86_64)
+      gadget_source="$GADGET_X86_64_SO"
+      ;;
+    x86)
+      gadget_source="$GADGET_X86_SO"
       ;;
     *)
       die "Internal error: unhandled ABI $abi"
@@ -748,6 +886,9 @@ for abi in "${REQUIRED_ABIS[@]}"; do
 done
 if (( DEBUGGABLE )); then
   VERIFY_CMD+=(--debuggable)
+fi
+if (( ABSOLUTE_OVERLAY )) && [[ "$CONFIG_MODE" == "script" ]]; then
+  VERIFY_CMD+=(--absolute-overlay)
 fi
 
 note "Running independent final verification..."

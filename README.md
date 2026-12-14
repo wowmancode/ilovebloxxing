@@ -54,7 +54,7 @@ The workflow `.github/workflows/build-apk.yml` performs the complete build on `u
 | Input | Default | Effect |
 | --- | --- | --- |
 | `apkm_url` | target release URL | Downloaded only inside the runner |
-| `frida_version` | `latest-major:17` | Resolves the newest 17.x release with an arm64 Gadget; exact versions such as `17.2.17` are also accepted |
+| `frida_version` | `latest-major:17` | Resolves the newest 17.x release with Gadgets for the required ABIs; exact versions are also accepted |
 | `apktool_version` | `latest` | Apktool release to download; accepts `latest` or an exact version |
 | `apkeditor_version` | `latest` | APKEditor release to download; accepts `latest` or an exact version |
 | `build_tools_version` | `35.0.0` | Must be >= 35.0.0 for `zipalign -P` |
@@ -62,6 +62,10 @@ The workflow `.github/workflows/build-apk.yml` performs the complete build on `u
 | `no_armv7` | `false` | If false, `armeabi-v7a` is required and verified |
 | `rename_gadget` | `false` | Emits `libbloxxcore.so` instead of `libfrida-gadget.so` |
 | `listen_mode` | `false` | Uses `frida-gadget-listen.config` (loopback port 27183) instead of script mode |
+| `diagnostic` | `false` | Shows visible startup-stage Toasts in the overlay for no-ADB troubleshooting |
+| `in_app_overlay` | `false` | Attaches the console inside the Roblox Activity window instead of using `TYPE_APPLICATION_OVERLAY` |
+| `absolute_overlay` | `false` | Writes the overlay to the primary user's app-private files directory before Gadget loads |
+| `build_label` | empty | Optional filename label, for example `redfinger` |
 | `release_tag` | `bloxxy-build` | Creates or updates this Release with the signed APK, checksum, and verification report; clear it to use an Actions artifact instead |
 
 ### Trigger from the command line
@@ -120,6 +124,8 @@ Install:
 - Frida Gadget 16.5 or newer; 17.x is preferred.
   - `frida-gadget-<version>-android-arm64.so` (or `.so.xz`)
   - `frida-gadget-<version>-android-arm.so` (or `.so.xz`) when building `armeabi-v7a`
+  - `frida-gadget-<version>-android-x86_64.so` (or `.so.xz`) when the target contains `lib/x86_64`
+  - `frida-gadget-<version>-android-x86.so` (or `.so.xz`) when the target contains `lib/x86`
 - The target Roblox `.apkm` bundle or an already merged standalone APK.
 
 No target APK or tool binary is stored in this repository. `build_apk.sh` never downloads anything.
@@ -141,6 +147,8 @@ bash ./build_apk.sh \
   --input /path/to/com.roblox.client_2.749.1427-24086_3arch_4ad3c134cec29bbbf7c4178b3cdb71f6_apkmirror.com.apkm \
   --gadget-arm64 /path/to/frida-gadget-17.2.17-android-arm64.so.xz \
   --gadget-arm /path/to/frida-gadget-17.2.17-android-arm.so.xz \
+  --gadget-x86_64 /path/to/frida-gadget-17.2.17-android-x86_64.so.xz \
+  --gadget-x86 /path/to/frida-gadget-17.2.17-android-x86.so.xz \
   --apktool /path/to/apktool_2.11.1.jar \
   --apkeditor /path/to/APKEditor.jar \
   --keystore /path/to/release.keystore \
@@ -183,8 +191,11 @@ If `--keystore` is omitted, the script generates a development keystore under th
 | `--debuggable` | Sets `android:debuggable="true"` in the decoded manifest. |
 | `--no-armv7` | Explicitly opts out of requiring and verifying `armeabi-v7a`. |
 | `--rename-gadget` | Uses `libbloxxcore.so` (or `RENAMED_GADGET_NAME`) and updates SMALI, config, overlay path, and verification. |
+| `--in-app-overlay` | Attaches the console to the Roblox Activity via `addContentView` instead of an overlay window. |
+| `--diagnostic` | Enables visible stage Toasts for no-ADB diagnosis. |
+| `--absolute-overlay` | Writes the overlay to `/data/user/0/com.roblox.client/files/bloxxy_overlay.js` before Gadget loads and points script mode at that absolute path. |
 
-Additional options include `--input`, `--output`, `--work-dir`, `--keep-work`, `--gadget-name`, `--gadget-arm64`, `--gadget-arm`, `--apktool`, `--apkeditor`, `--config`, `--listen`, `--overlay`, and `--payload`.
+Additional options include `--input`, `--output`, `--work-dir`, `--keep-work`, `--gadget-name`, `--gadget-arm64`, `--gadget-arm`, `--gadget-x86_64`, `--gadget-x86`, `--apktool`, `--apkeditor`, `--config`, `--listen`, `--overlay`, and `--payload`.
 
 ### Build outputs
 
@@ -260,9 +271,11 @@ Full payload-delivery instructions are in [HOW_TO_EXECUTE_CODE.md](HOW_TO_EXECUT
    - `apktool.yml` gets `so` in `doNotCompress`; later `strip-signatures` also forces every `lib/**/*.so` entry to be stored uncompressed.
    - `payload_example.js` is JSON-encoded into the first sentinel in `overlay.js`.
    - The Gadget config is validated for `runtime.type = "qjs"`, `java.enabled = true`, and `lib<gadget>.overlay.so` for script mode.
+   - With `--absolute-overlay`, `BloxxyBootstrap.prepareOverlay()` is generated in SMALI and called before `System.loadLibrary`; it writes the rendered overlay to the primary user's app-private files directory.
 5. **Inject native assets**
    - `libfrida-gadget.so` (or `libbloxxcore.so` with `--rename-gadget`), `lib<gadget>.config.so`, and `lib<gadget>.overlay.so` are copied into every required ABI directory.
    - Missing `lib/arm64-v8a` is a hard failure. Missing `lib/armeabi-v7a` is a hard failure unless `--no-armv7` is passed.
+   - If the merged APK contains `lib/x86_64` or `lib/x86`, matching Gadgets are injected and verified there as well. Unsupported ABI directories hard-fail the build.
 6. **Rebuild**
    - `apktool b` rebuilds the standalone APK with `--use-aapt2` when supported.
 7. **Strip, align, and sign**
@@ -273,7 +286,7 @@ Full payload-delivery instructions are in [HOW_TO_EXECUTE_CODE.md](HOW_TO_EXECUT
 8. **Verify**
    - `scripts/verify_apk.py` independently parses the final APK:
      - ZIP integrity and required ABI entries.
-     - Gadget ELF class, machine, and `PT_LOAD` alignment (`0x4000` minimum for `arm64-v8a`, `0x1000` minimum for `armeabi-v7a`).
+     - Gadget ELF class, machine, and `PT_LOAD` alignment (`0x4000` minimum for 64-bit `arm64-v8a`/`x86_64`, `0x1000` minimum for 32-bit `armeabi-v7a`/`x86`).
      - Config JSON mode, loopback/port rules, QJS runtime, and Java bridge.
      - Overlay controls and embedded payload content.
      - DEX structure and the exact target class's `<clinit>`: `const-string "<gadget>"` immediately followed by `System.loadLibrary(String)`.
@@ -315,6 +328,8 @@ Gadget loads the bundled overlay at startup. The overlay waits for the Android A
 
 The overlay logs under the fixed tag `BLOXXY_OVERLAY`. The default payload logs under `BLOXXY_PAYLOAD`.
 
+If `SYSTEM_ALERT_WINDOW` permission is unavailable, `WindowManager.addView` fails, or the Roblox Activity sets `PRIVATE_FLAG_HIDE_NON_SYSTEM_OVERLAY_WINDOWS`, the script automatically falls back to adding the same console inside the Roblox Activity with `Activity.addContentView`. `--in-app-overlay` forces that mode from startup, which is useful on cloud phones where floating overlay windows are hidden or cannot be granted.
+
 ### Listen mode and local-socket fallback
 
 `frida-gadget-listen.config`:
@@ -354,8 +369,8 @@ Switching an existing APK from script mode to listen mode requires a rebuild bec
 ### 16 KiB page size
 
 - The workflow defaults to the newest Frida 17.x Android Gadget and fails if the selected version is older than 16.5.
-- `verify_apk.py` parses ELF program headers and requires `PT_LOAD` alignment `0x4000` or larger for `arm64-v8a`.
-- `armeabi-v7a` is checked against a 4 KiB minimum because Android's 16 KiB page-size devices are 64-bit; the 32-bit gadget is still verified as an ARM ELF with valid page alignment.
+- `verify_apk.py` parses ELF program headers and requires `PT_LOAD` alignment `0x4000` or larger for 64-bit `arm64-v8a` and `x86_64`.
+- `armeabi-v7a` and `x86` are checked against a 4 KiB minimum because Android's 16 KiB page-size devices are 64-bit; the 32-bit gadgets are still verified for valid class, machine, and page alignment.
 - `zipalign -P 16` aligns every stored `.so` at a 16 KiB boundary, and both the Python offset check and `zipalign -c -P 16 4` must pass.
 - Use Android SDK Build-Tools 35.0.0 or newer; older `zipalign` binaries do not accept `-P`.
 
@@ -398,9 +413,10 @@ App Bundle builds often set `android:extractNativeLibs="false"`. In that mode na
 - **If Android 17 blocks the app from launching Settings from the background:** keep Roblox foregrounded, wait for the delayed permission prompt, or use the manual Settings path or adb app-op grant above.
 - **If Android 17 blocks reading `/data/local/tmp` through SELinux:** use the overlay text field, stream the payload through `run-as` into `files/payload.js` on a `--debuggable` build, or use the listen-mode APK.
 - **If Android 17 rejects the overlay window type or flags:** the script still uses `TYPE_APPLICATION_OVERLAY` and `FLAG_NOT_FOCUSABLE` as its base contract; inspect `WindowManager`, `SecurityException`, and `BadTokenException` in logcat. A collapsed non-focusable window has the narrowest permission requirements.
+- **If Roblox or a cloud-phone image hides overlay windows:** the script detects `PRIVATE_FLAG_HIDE_NON_SYSTEM_OVERLAY_WINDOWS` and falls back to an in-Activity console via `addContentView`. Build with `-f in_app_overlay=true` to force in-app mode from startup, and `-f diagnostic=true` to show stage Toasts without ADB.
 - **If Android 17 blocks sideloading through Advanced Protection:** on an unmanaged device you control, temporarily disable Advanced Protection in `Settings > Security & privacy > Advanced protection`, allow the installer source, install the APK, then re-enable the setting. Managed-device policy cannot be overridden locally.
 - **If Android 17 states a Play Store or signature conflict:** the repackaged APK cannot update or be updated by the Play Store version because the signing certificate differs. Uninstall the store version before installing the rebuilt APK, or keep them on separate devices/users.
-- **If Android 17 rejects native libraries for 16 KiB alignment:** use Frida >= 16.5 (17.x preferred), Build-Tools >= 35.0.0, confirm `readelf -lW` shows `Align 0x4000` on the arm64 gadget, and rebuild without post-signing recompression.
+- **If Android 17 rejects native libraries for 16 KiB alignment:** use Frida >= 16.5 (17.x preferred), Build-Tools >= 35.0.0, confirm `readelf -lW` shows `Align 0x4000` on 64-bit gadgets, and rebuild without post-signing recompression.
 - **If Android 17 changes how split bundles are installed:** keep the `.apkm` as input so APKEditor merges all config splits into one standalone APK; an unmerged base APK is rejected by the decode stage.
 - **If Android 17 ignores a renamed Gadget config:** rebuild with `--gadget-name frida-gadget`, or use the listen-mode APK. The script can be loaded over the forwarded socket without repackaging.
 - **If Android 17 requires stricter signature verification:** the pipeline always emits and verifies v2 and v3. Re-sign with the same keystore and Build-Tools >= 35.0.0 if a custom signer removed either block.
@@ -432,12 +448,12 @@ The build and runtime provide several optional reductions in obvious indicators:
 - Repackaging changes the APK signing certificate, manifest attributes, native library list, and loaded process image. These are detectable properties regardless of library renaming.
 - Frida Gadget causes additional mapped code and threads inside the Roblox process. The Java bridge and native hooks are visible to in-process integrity checks.
 - `SYSTEM_ALERT_WINDOW` overlays are enumerable by the system and by the same process; `FLAG_NOT_FOCUSABLE` reduces input interference but does not hide the window from inspection.
-- The pipeline supports `arm64-v8a` and optionally `armeabi-v7a`. It does not inject Gadget into `x86` or `x86_64` split libraries.
+- The pipeline injects `arm64-v8a`, `armeabi-v7a` unless disabled, and `x86_64`/`x86` whenever those ABI directories are present in the merged APK. Unsupported ABI directories cause a hard failure instead of an uninstrumented build.
 - A non-root app cannot modify its installed native libraries or bypass its SELinux domain. File reads are limited to paths permitted to the app UID and domain.
 - The listen-mode choice is packaged into the APK, so switching from script mode to listen mode requires one rebuild; after that, scripts can be loaded over the forwarded loopback socket without rebuilding.
 - Overlay `Eval Text` runs on the Android main thread. Synchronous long-running payloads block the overlay and game UI.
 - QuickJS payloads cannot use Node.js modules. Use the Frida Java and native APIs available in the Gadget process.
-- In script mode, relative overlay paths rely on the Gadget build resolving the path relative to its config file. If that differs in a specific Gadget build, use an absolute path in a custom config or the listen-mode variant.
+- In script mode, relative overlay paths rely on the Gadget build resolving the path relative to its config file. `--absolute-overlay` removes that dependency on the primary user by writing the overlay to `/data/user/0/com.roblox.client/files/bloxxy_overlay.js` before Gadget loads; secondary-user profiles still need listen mode or a custom install wrapper.
 
 ## More documentation
 

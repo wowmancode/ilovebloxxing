@@ -44,10 +44,14 @@ ALIGNMENT_4K = 4 * 1024
 REQUIRED_ELF_MACHINE = {
     "arm64-v8a": (2, 183),       # ELFCLASS64, EM_AARCH64
     "armeabi-v7a": (1, 40),      # ELFCLASS32, EM_ARM
+    "x86_64": (2, 62),           # ELFCLASS64, EM_X86_64
+    "x86": (1, 3),               # ELFCLASS32, EM_386
 }
 REQUIRED_ELF_ALIGN = {
     "arm64-v8a": ALIGNMENT_16K,
     "armeabi-v7a": ALIGNMENT_4K,
+    "x86_64": ALIGNMENT_16K,
+    "x86": ALIGNMENT_4K,
 }
 
 
@@ -388,6 +392,69 @@ class DexFile:
             return None
         return None
 
+    def class_has_method(self, class_descriptor: str, method_name: str) -> bool:
+        for class_def_index in range(self.class_defs_size):
+            class_def_offset = self.class_defs_off + class_def_index * 32
+            self._check_range(class_def_offset, 32, "class_def")
+            class_idx = struct.unpack_from("<I", self.data, class_def_offset)[0]
+            if self.get_type(class_idx) != class_descriptor:
+                continue
+
+            class_data_off = struct.unpack_from(
+                "<I", self.data, class_def_offset + 24
+            )[0]
+            if class_data_off == 0:
+                return False
+            self._check_range(class_data_off, 4, "class_data_item")
+            position = class_data_off
+            static_fields_size, position = read_uleb128(self.data, position)
+            instance_fields_size, position = read_uleb128(self.data, position)
+            direct_methods_size, position = read_uleb128(self.data, position)
+            virtual_methods_size, position = read_uleb128(self.data, position)
+
+            for _ in range(static_fields_size + instance_fields_size):
+                _, position = read_uleb128(self.data, position)
+                _, position = read_uleb128(self.data, position)
+
+            for method_count in (direct_methods_size, virtual_methods_size):
+                method_idx = 0
+                for _ in range(method_count):
+                    method_idx_diff, position = read_uleb128(self.data, position)
+                    method_idx += method_idx_diff
+                    _, position = read_uleb128(self.data, position)  # access flags
+                    _, position = read_uleb128(self.data, position)  # code_off
+                    _, name, _ = self.get_method(method_idx)
+                    if name == method_name:
+                        return True
+            return False
+        return False
+
+    def code_references_method(
+        self,
+        code_off: int,
+        class_descriptor: str,
+        method_name: str,
+    ) -> bool:
+        if code_off == 0:
+            return False
+        self._check_range(code_off, 16, "code_item")
+        insns_size = struct.unpack_from("<I", self.data, code_off + 12)[0]
+        insns_offset = code_off + 16
+        self._check_range(insns_offset, insns_size * 2, "code_item instructions")
+        units = struct.unpack_from(f"<{insns_size}H", self.data, insns_offset)
+
+        for index in range(len(units) - 1):
+            opcode = units[index] & 0xFF
+            if opcode not in (0x71, 0x77):  # invoke-static[/range]
+                continue
+            method_idx = units[index + 1]
+            if method_idx >= self.method_ids_size:
+                continue
+            method_class, name, _ = self.get_method(method_idx)
+            if method_class == class_descriptor and name == method_name:
+                return True
+        return False
+
     def clinit_calls_load_library(self, code_off: int, gadget_name: str) -> bool:
         if code_off == 0:
             return False
@@ -419,6 +486,8 @@ class DexFile:
             if invoke_opcode not in (0x71, 0x77):  # invoke-static[/range]
                 continue
             method_idx = units[invoke_index + 1]
+            if method_idx >= self.method_ids_size:
+                continue
             class_desc, method_name, proto = self.get_method(method_idx)
             if (
                 class_desc == "Ljava/lang/System;"
@@ -443,6 +512,7 @@ class Verifier:
             "gadget_name": args.gadget_name,
             "application_class": args.application_class,
             "config_mode": args.config_mode,
+            "absolute_overlay": bool(getattr(args, "absolute_overlay", False)),
             "checks": {},
             "failures": [],
         }
@@ -561,7 +631,7 @@ class Verifier:
                         with archive.open(gadget_info, "r") as stream:
                             elf_info = read_elf_alignment(stream, abi)
                         abi_result["gadget"].update(elf_info)
-                        if abi == "arm64-v8a":
+                        if abi in {"arm64-v8a", "x86_64"}:
                             abi_result["gadget"]["sixteen_kb_required"] = True
                         else:
                             abi_result["gadget"]["sixteen_kb_required"] = False
@@ -643,7 +713,11 @@ class Verifier:
         if self.args.config_mode == "script":
             if interaction.get("type") != "script":
                 self.fail(f"{label}: interaction.type must be 'script'")
-            expected_path = f"lib{self.args.gadget_name}.overlay.so"
+            expected_path = (
+                "/data/user/0/com.roblox.client/files/bloxxy_overlay.js"
+                if getattr(self.args, "absolute_overlay", False)
+                else f"lib{self.args.gadget_name}.overlay.so"
+            )
             if interaction.get("path") != expected_path:
                 self.fail(
                     f"{label}: interaction.path must be {expected_path!r}, "
@@ -666,6 +740,8 @@ class Verifier:
 
     def check_dex_clinit(self) -> None:
         target_descriptor = "L" + self.args.application_class.replace(".", "/") + ";"
+        bootstrap_descriptor = "Lcom/roblox/client/BloxxyBootstrap;"
+        absolute_overlay = bool(getattr(self.args, "absolute_overlay", False))
         dex_names = sorted(
             (
                 name
@@ -679,15 +755,27 @@ class Verifier:
             return
 
         matches: list[dict[str, Any]] = []
+        bootstrap_matches: list[str] = []
         with zipfile.ZipFile(self.apk_path, "r") as archive:
             for dex_name in dex_names:
                 data = archive.read(dex_name)
                 dex = DexFile(dex_name, data)
+                if absolute_overlay and dex.class_has_method(
+                    bootstrap_descriptor, "prepareOverlay"
+                ):
+                    bootstrap_matches.append(dex_name)
                 clinit = dex.find_clinit(target_descriptor)
                 if clinit is None:
                     continue
                 code_off, method_idx = clinit
                 loaded = dex.clinit_calls_load_library(code_off, self.args.gadget_name)
+                bootstrap_called = (
+                    dex.code_references_method(
+                        code_off, bootstrap_descriptor, "prepareOverlay"
+                    )
+                    if absolute_overlay
+                    else not absolute_overlay
+                )
                 matches.append(
                     {
                         "dex": dex_name,
@@ -696,6 +784,7 @@ class Verifier:
                         "clinit_method_idx": method_idx,
                         "clinit_code_off": code_off,
                         "load_library_verified": loaded,
+                        "overlay_bootstrap_verified": bootstrap_called,
                     }
                 )
 
@@ -723,10 +812,32 @@ class Verifier:
                     f"loadLibrary verified in {match['dex']} "
                     f"{target_descriptor}-><clinit>()V"
                 )
+            if absolute_overlay and not match["overlay_bootstrap_verified"]:
+                self.fail(
+                    f"{match['dex']}: {target_descriptor}-><clinit>()V does not call "
+                    f"{bootstrap_descriptor}->prepareOverlay()V before loading Gadget"
+                )
+
+        if absolute_overlay:
+            if not bootstrap_matches:
+                self.fail(
+                    f"Overlay bootstrap helper {bootstrap_descriptor}->prepareOverlay()V "
+                    "was not found in any classes*.dex"
+                )
+            else:
+                self.note(
+                    "Overlay bootstrap helper verified in "
+                    + ", ".join(bootstrap_matches)
+                )
 
         self.report["checks"]["dex"] = {
             "target_descriptor": target_descriptor,
             "matches": matches,
+            "bootstrap": {
+                "descriptor": bootstrap_descriptor,
+                "method": "prepareOverlay",
+                "matches": bootstrap_matches,
+            },
         }
 
     def check_manifest(self) -> None:
@@ -935,6 +1046,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--config-mode",
         choices=("script", "listen"),
         required=True,
+    )
+    verify.add_argument(
+        "--absolute-overlay",
+        action="store_true",
+        help="Require interaction.path to use the app-private overlay written by BloxxyBootstrap",
     )
     verify.add_argument("--payload", help="payload_example.js path to compare")
     verify.add_argument("--report", help="Write JSON verification report here")

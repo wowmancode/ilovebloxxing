@@ -15,6 +15,8 @@ After the overlay permission is granted, a compact floating `BLOX` button appear
 - `Grant Permission` opens `Settings.ACTION_MANAGE_OVERLAY_PERMISSION` for `package:com.roblox.client`. If the intent fails or no-ops, the overlay logs the manual Settings path and the adb deep-link fallback under `BLOXXY_OVERLAY`.
 - `Reload` re-reads the last executed file, or re-evaluates the last source. If nothing has been run yet, it executes the embedded default payload.
 
+If `SYSTEM_ALERT_WINDOW` permission is unavailable, `WindowManager.addView` fails, or Roblox sets `PRIVATE_FLAG_HIDE_NON_SYSTEM_OVERLAY_WINDOWS`, the script attaches the same console inside the Roblox Activity using `Activity.addContentView`. Build with `--in-app-overlay` (workflow input `in_app_overlay: true`) to force this mode and `--diagnostic` (`diagnostic: true`) to show visible stage Toasts without ADB.
+
 File paths entered into `Run File` support three forms:
 
 - Absolute paths such as `/data/local/tmp/payload.js` and `/data/user/0/com.roblox.client/files/payload.js`.

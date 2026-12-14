@@ -70,17 +70,24 @@ jobs:
           overlay = Path("overlay.js").read_text(encoding="utf-8")
           payload = Path("payload_example.js").read_text(encoding="utf-8")
           sentinel = '"__BLOXXY_DEFAULT_PAYLOAD_UNSET__"'
+          diagnostic_sentinel = '"__BLOXXY_DIAGNOSTIC_MODE__"'
+          in_app_sentinel = '"__BLOXXY_FORCE_IN_APP__"'
 
           assert overlay.count(sentinel) == 2, (
               "overlay.js must contain exactly two sentinel literals: one for "
               "build-time replacement and one for the standalone fallback check"
           )
+          assert overlay.count(diagnostic_sentinel) == 1
+          assert overlay.count(in_app_sentinel) == 1
           assert "new Function(source)" in overlay
           assert "TYPE_APPLICATION_OVERLAY" in overlay
           assert "FLAG_NOT_FOCUSABLE" in overlay
+          assert "addContentView" in overlay
 
           rendered = overlay.replace(sentinel, json.dumps(payload, ensure_ascii=False), 1)
           rendered = rendered.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+          rendered = rendered.replace(diagnostic_sentinel, json.dumps("false"), 1)
+          rendered = rendered.replace(in_app_sentinel, json.dumps("false"), 1)
           assert "BLOXXY_PAYLOAD" in rendered
           assert "__BLOXXY_DEFAULT_PAYLOAD_UNSET__" in rendered
           print("overlay/payload substitution contract is valid")

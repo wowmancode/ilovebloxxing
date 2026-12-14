@@ -52,6 +52,14 @@
     ].join("\n");
   }
 
+  // Build-time switches. The pipeline replaces the quoted sentinel in each
+  // assignment with "true" or "false"; an unbuilt overlay.js runs with both
+  // switches disabled.
+  var DIAGNOSTIC_MODE = "__BLOXXY_DIAGNOSTIC_MODE__";
+  var FORCE_IN_APP = "__BLOXXY_FORCE_IN_APP__";
+  var DIAGNOSTIC_ENABLED = DIAGNOSTIC_MODE === "true";
+  var FORCE_IN_APP_ENABLED = FORCE_IN_APP === "true";
+
   // Mutable process-local state. Keeping it in one object makes the lifecycle
   // explicit and lets callbacks registered via Java.registerClass close over it.
   var state = {
@@ -65,7 +73,11 @@
     status: null,
     ui: null,
     overlayAttached: false,
+    flowStarted: false,
     permissionPrompted: false,
+    attachMode: null,
+    inAppActivity: null,
+    fallbackStarted: false,
     lastExecuted: null,
     statusText: "Ready. Default payload is prefilled.",
     statusIsError: false,
@@ -87,15 +99,30 @@
     var text = String(message);
     try {
       var Log = Java.use("android.util.Log");
-      var tagAndMessage = ["java.lang.String", "java.lang.String"];
       if (level === "error") {
-        Log.e.overload(tagAndMessage[0], tagAndMessage[1])(LOG_TAG, text);
+        try {
+          Log.e.overload("java.lang.String", "java.lang.String")(LOG_TAG, text);
+        } catch (_) {
+          Log.e(LOG_TAG, text);
+        }
       } else if (level === "warn") {
-        Log.w.overload(tagAndMessage[0], tagAndMessage[1])(LOG_TAG, text);
+        try {
+          Log.w.overload("java.lang.String", "java.lang.String")(LOG_TAG, text);
+        } catch (_) {
+          Log.w(LOG_TAG, text);
+        }
       } else if (level === "debug") {
-        Log.d.overload(tagAndMessage[0], tagAndMessage[1])(LOG_TAG, text);
+        try {
+          Log.d.overload("java.lang.String", "java.lang.String")(LOG_TAG, text);
+        } catch (_) {
+          Log.d(LOG_TAG, text);
+        }
       } else {
-        Log.i.overload(tagAndMessage[0], tagAndMessage[1])(LOG_TAG, text);
+        try {
+          Log.i.overload("java.lang.String", "java.lang.String")(LOG_TAG, text);
+        } catch (_) {
+          Log.i(LOG_TAG, text);
+        }
       }
     } catch (_) {
       try {
@@ -104,6 +131,19 @@
         // Nothing else is available before the JS runtime is fully attached.
       }
     }
+  }
+
+  function getSystemServiceSafe(context, serviceName) {
+    try {
+      var service = context.getSystemService(String(serviceName));
+      if (service !== null && service !== undefined) {
+        return service;
+      }
+    } catch (_) {
+      // Fall through to an explicit overload call.
+    }
+    var overload = context.getSystemService.overload("java.lang.String");
+    return overload.call(context, String(serviceName));
   }
 
   function formatError(err) {
@@ -262,10 +302,35 @@
   function hasOverlayPermission(context) {
     try {
       var AndroidSettings = Java.use("android.provider.Settings");
-      return AndroidSettings.canDrawOverlays.overload("android.content.Context")(context) === true;
+      var canDrawOverlays = AndroidSettings.canDrawOverlays;
+      try {
+        return canDrawOverlays.overload("android.content.Context")(context) === true;
+      } catch (_) {
+        return canDrawOverlays.call(AndroidSettings, context) === true;
+      }
     } catch (err) {
-      logcat("error", "Settings.canDrawOverlays failed: " + formatError(err));
-      return false;
+      logcat("warn", "Settings.canDrawOverlays failed; trying AppOps: " + formatError(err));
+      try {
+        var Process = Java.use("android.os.Process");
+        var appOps = getSystemServiceSafe(context, "appops");
+        var opName = "android:system_alert_window";
+        var uid = Process.myUid();
+        var packageName = String(context.getPackageName());
+        var mode;
+        try {
+          mode = appOps.unsafeCheckOpNoThrow
+            .overload("java.lang.String", "int", "java.lang.String")
+            (opName, uid, packageName);
+        } catch (_) {
+          mode = appOps.checkOpNoThrow
+            .overload("java.lang.String", "int", "java.lang.String")
+            (opName, uid, packageName);
+        }
+        return mode === 0;
+      } catch (inner) {
+        logcat("error", "Overlay permission check failed: " + formatError(inner));
+        return false;
+      }
     }
   }
 
@@ -278,17 +343,32 @@
   }
 
   function showToast(context, message) {
+    if (context === null || context === undefined) {
+      return;
+    }
+    var text = String(message);
     scheduleOnMain(function () {
       try {
         var Toast = Java.use("android.widget.Toast");
-        Toast.makeText
-          .overload("android.content.Context", "java.lang.CharSequence", "int")
-          (context, String(message), Toast.LENGTH_LONG.value)
-          .show();
+        try {
+          Toast.makeText
+            .overload("android.content.Context", "java.lang.CharSequence", "int")
+            (context, text, Toast.LENGTH_LONG.value)
+            .show();
+        } catch (_) {
+          Toast.makeText(context, text, Toast.LENGTH_LONG.value).show();
+        }
       } catch (err) {
         logcat("warn", "Toast failed: " + formatError(err));
       }
     });
+  }
+
+  function diagToast(context, message) {
+    logcat("info", "[diag] " + String(message));
+    if (DIAGNOSTIC_ENABLED) {
+      showToast(context, "Bloxxy: " + String(message));
+    }
   }
 
   function promptForOverlayPermission(context) {
@@ -307,9 +387,24 @@
         } catch (_) {
           // The literal above is the same framework constant on all supported APIs.
         }
-        var intent = Intent.$new(action, Uri.parse("package:" + PACKAGE_NAME));
+        var uri = Uri.parse("package:" + PACKAGE_NAME);
+        var intent;
+        try {
+          intent = Intent.$new(action, uri);
+        } catch (_) {
+          intent = Intent.$new(action);
+          intent.setData(uri);
+        }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK.value);
-        context.startActivity(intent);
+        try {
+          context.startActivity(intent);
+        } catch (startError) {
+          var activity = findRobloxActivity();
+          if (activity === null) {
+            throw startError;
+          }
+          activity.startActivity(intent);
+        }
         logcat("info", "Requested overlay permission through ACTION_MANAGE_OVERLAY_PERMISSION");
       } catch (err) {
         logcat("warn", "Could not open overlay permission settings automatically: " + formatError(err));
@@ -320,21 +415,53 @@
     });
   }
 
-  function watchOverlayPermission() {
-    if (state.context === null || state.overlayAttached) {
-      return;
+  function ensureDispatchers() {
+    if (state.clickDispatcher === null) {
+      state.clickDispatcher = createClickDispatcher();
     }
-    if (hasOverlayPermission(state.context)) {
-      ensureOverlay(state.context);
-      return;
+    if (state.touchDispatcher === null) {
+      state.touchDispatcher = createTouchDispatcher();
     }
-    scheduleLater(watchOverlayPermission, 1000);
   }
 
-  function onApplicationContextReady(context) {
-    logcat("info", "Application context acquired; checking overlay permission");
-    if (hasOverlayPermission(context)) {
-      ensureOverlay(context);
+  function initializeUiRuntime(context, attempt) {
+    try {
+      ensureDispatchers();
+      beginOverlayFlow(context);
+    } catch (err) {
+      logcat("error", "UI runtime initialization failed: " + formatError(err));
+      if (attempt === 0) {
+        diagToast(context, "callback init failed, retrying");
+      }
+      if (attempt < 20) {
+        scheduleLater(function () {
+          initializeUiRuntime(context, attempt + 1);
+        }, 500);
+      } else {
+        showToast(context, "Bloxxy init failed: " + formatError(err));
+      }
+    }
+  }
+
+  function beginOverlayFlow(context) {
+    if (state.flowStarted || state.overlayAttached || state.fallbackStarted) {
+      return;
+    }
+    state.flowStarted = true;
+
+    var granted = hasOverlayPermission(context);
+    logcat("info", "Overlay permission check: granted=" + String(granted));
+    diagToast(context, granted ? "permission granted" : "permission not granted");
+
+    if (FORCE_IN_APP_ENABLED) {
+      logcat("info", "Forced in-app overlay mode is enabled");
+      startInAppFallback(context, "forced in-app mode");
+      return;
+    }
+
+    if (granted) {
+      ensureWindowOverlay(context);
+      monitorWindowOverlayVisibility(context, 0);
       return;
     }
 
@@ -343,13 +470,265 @@
       // Give the process a short window to become foreground before launching
       // Settings; Android 10+ restricts background activity starts.
       scheduleLater(function () {
+        if (state.overlayAttached) {
+          return;
+        }
         if (hasOverlayPermission(context)) {
+          ensureWindowOverlay(context);
           return;
         }
         promptForOverlayPermission(context);
       }, 750);
     }
-    scheduleLater(watchOverlayPermission, 1000);
+
+    scheduleLater(function () {
+      watchOverlayPermission(context, 0);
+    }, 1000);
+
+    // If overlay permission stays unavailable, attach the same console inside
+    // the Roblox Activity window so cloud-phone or overlay-blocked environments
+    // still get a usable button.
+    scheduleLater(function () {
+      if (!state.overlayAttached && !hasOverlayPermission(context)) {
+        startInAppFallback(context, "overlay permission unavailable");
+      }
+    }, 4500);
+  }
+
+  function ensureWindowOverlay(context) {
+    if (state.overlayAttached || state.attachMode === "window") {
+      return;
+    }
+    scheduleOnMain(function () {
+      if (state.overlayAttached || state.attachMode === "window") {
+        return;
+      }
+      try {
+        if (!hasOverlayPermission(context)) {
+          logcat("warn", "Overlay permission is not granted yet");
+          return;
+        }
+        attachWindowOverlay(context);
+      } catch (err) {
+        logcat("error", "Could not attach floating overlay: " + formatError(err));
+        diagToast(context, "floating overlay failed: " + formatError(err));
+        startInAppFallback(context, "floating overlay failed");
+      }
+    });
+  }
+
+  function watchOverlayPermission(context, attempt) {
+    if (state.overlayAttached || state.attachMode === "window") {
+      return;
+    }
+    if (hasOverlayPermission(context)) {
+      ensureWindowOverlay(context);
+      return;
+    }
+    scheduleLater(function () {
+      watchOverlayPermission(context, attempt + 1);
+    }, 1000);
+  }
+
+  function findRobloxActivity() {
+    var found = null;
+    try {
+      Java.choose("android.app.Activity", {
+        onMatch: function (activity) {
+          if (found !== null) {
+            return;
+          }
+          try {
+            if (String(activity.getPackageName()) !== PACKAGE_NAME) {
+              return;
+            }
+            if (activity.isFinishing()) {
+              return;
+            }
+            found = activity;
+          } catch (_) {
+            // Ignore instances whose state cannot be queried.
+          }
+        },
+        onComplete: function () {}
+      });
+    } catch (err) {
+      logcat("debug", "Java.choose(Activity) failed: " + formatError(err));
+    }
+    return found;
+  }
+
+  function activityHidesOverlays(activity) {
+    try {
+      var attrs = activity.getWindow().getAttributes();
+      var privateFlags = attrs.privateFlags.value;
+      var flagValue = 0;
+      try {
+        var WindowParams = Java.use("android.view.WindowManager$LayoutParams");
+        flagValue = WindowParams.PRIVATE_FLAG_HIDE_NON_SYSTEM_OVERLAY_WINDOWS.value;
+      } catch (_) {
+        flagValue = 0;
+      }
+      return flagValue !== 0 && (privateFlags & flagValue) !== 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function detachWindowOverlay(context) {
+    if (state.attachMode !== "window") {
+      return;
+    }
+    try {
+      if (state.wm !== null && state.root !== null) {
+        state.wm.removeView(state.root);
+      }
+    } catch (err) {
+      logcat("debug", "Floating overlay detach failed: " + formatError(err));
+    }
+
+    state.overlayAttached = false;
+    state.attachMode = null;
+    state.wm = null;
+    state.params = null;
+    state.root = null;
+    state.ui = null;
+    state.collapsed = null;
+    state.panel = null;
+    state.field = null;
+    state.status = null;
+    state.clickHandlers = {};
+    state.touchHandlers = {};
+  }
+
+  function startInAppFallback(context, reason) {
+    if (state.attachMode === "window") {
+      detachWindowOverlay(context);
+    }
+    if (state.overlayAttached || state.fallbackStarted) {
+      return;
+    }
+    state.fallbackStarted = true;
+    state.fallbackReason = String(reason);
+    logcat("warn", "Starting in-app overlay fallback: " + String(reason));
+    diagToast(context, "in-app fallback: " + String(reason));
+    scheduleInAppAttach(context, 0);
+  }
+
+  function scheduleInAppAttach(context, attempt) {
+    if (state.overlayAttached) {
+      return;
+    }
+
+    var activity = findRobloxActivity();
+    if (activity !== null) {
+      scheduleOnMain(function () {
+        if (state.overlayAttached) {
+          return;
+        }
+        try {
+          if (activity.isFinishing()) {
+            scheduleLater(function () {
+              scheduleInAppAttach(context, attempt + 1);
+            }, 300);
+            return;
+          }
+          attachInAppOverlay(context, activity);
+        } catch (err) {
+          logcat("error", "In-app overlay attach failed: " + formatError(err));
+          if (attempt === 0) {
+            diagToast(context, "in-app attach failed: " + formatError(err));
+          }
+          if (attempt < 120) {
+            scheduleLater(function () {
+              scheduleInAppAttach(context, attempt + 1);
+            }, 500);
+          }
+        }
+      });
+      return;
+    }
+
+    if (attempt < 120) {
+      scheduleLater(function () {
+        scheduleInAppAttach(context, attempt + 1);
+      }, 500);
+    } else {
+      logcat("error", "No Roblox Activity found for in-app overlay fallback");
+      diagToast(context, "no Roblox Activity found");
+    }
+  }
+
+  function monitorWindowOverlayVisibility(context, attempt) {
+    if (state.attachMode !== "window" || !state.overlayAttached) {
+      return;
+    }
+    var activity = findRobloxActivity();
+    if (activity !== null) {
+      if (activityHidesOverlays(activity)) {
+        logcat("warn", "Roblox Activity hides overlay windows; switching to in-app UI");
+        startInAppFallback(context, "activity hides overlay windows");
+      }
+      return;
+    }
+    if (attempt < 40) {
+      scheduleLater(function () {
+        monitorWindowOverlayVisibility(context, attempt + 1);
+      }, 500);
+    }
+  }
+
+  function watchInAppAttachment(context, activity) {
+    if (state.attachMode !== "in_app" || !state.overlayAttached) {
+      return;
+    }
+    var reattach = false;
+    try {
+      if (state.root === null || state.root.getParent() === null) {
+        reattach = true;
+      }
+      if (activity.isFinishing()) {
+        reattach = true;
+      }
+      try {
+        if (activity.isDestroyed()) {
+          reattach = true;
+        }
+      } catch (_) {
+        // Activity.isDestroyed() is unavailable on very old APIs.
+      }
+    } catch (_) {
+      reattach = true;
+    }
+
+    if (reattach) {
+      logcat("info", "In-app overlay container changed; reattaching");
+      state.overlayAttached = false;
+      state.attachMode = null;
+      state.inAppActivity = null;
+      state.root = null;
+      state.ui = null;
+      state.collapsed = null;
+      state.panel = null;
+      state.field = null;
+      state.status = null;
+      state.clickHandlers = {};
+      state.touchHandlers = {};
+      state.fallbackStarted = false;
+      startInAppFallback(context, "activity changed");
+      return;
+    }
+
+    scheduleLater(function () {
+      watchInAppAttachment(context, activity);
+    }, 1000);
+  }
+
+  function onApplicationContextReady(context) {
+    state.context = context;
+    logcat("info", "Application context acquired");
+    diagToast(context, "script loaded");
+    initializeUiRuntime(context, 0);
   }
 
   function pollForApplicationContext(attemptNumber) {
@@ -516,6 +895,27 @@
     return Impl.$new();
   }
 
+  function getOverlayPosition() {
+    if (state.attachMode === "window" && state.params !== null) {
+      return { x: state.params.x.value, y: state.params.y.value };
+    }
+    if (state.root !== null) {
+      return { x: state.root.getX(), y: state.root.getY() };
+    }
+    return { x: 0, y: 0 };
+  }
+
+  function applyOverlayPosition(x, y) {
+    if (state.attachMode === "window" && state.wm !== null && state.params !== null) {
+      state.params.x.value = Math.round(x);
+      state.params.y.value = Math.round(y);
+      state.wm.updateViewLayout(state.root, state.params);
+    } else if (state.root !== null) {
+      state.root.setX(x);
+      state.root.setY(y);
+    }
+  }
+
   function attachDrag(view, onTap) {
     var MotionEvent = Java.use("android.view.MotionEvent");
     var viewId = view.getId();
@@ -537,8 +937,9 @@
       if (action === MotionEvent.ACTION_DOWN.value) {
         downRawX = event.getRawX();
         downRawY = event.getRawY();
-        startX = state.params.x.value;
-        startY = state.params.y.value;
+        var current = getOverlayPosition();
+        startX = current.x;
+        startY = current.y;
         moved = false;
         return true;
       }
@@ -549,7 +950,7 @@
         if (Math.abs(dx) > thresholdPx || Math.abs(dy) > thresholdPx) {
           moved = true;
         }
-        if (moved && state.wm !== null && state.root !== null && state.params !== null) {
+        if (moved && state.root !== null) {
           var metrics = state.context.getResources().getDisplayMetrics();
           var rootWidth = state.root.getWidth();
           var rootHeight = state.root.getHeight();
@@ -561,9 +962,10 @@
           }
           var maxX = Math.max(0, metrics.widthPixels.value - rootWidth);
           var maxY = Math.max(0, metrics.heightPixels.value - rootHeight);
-          state.params.x.value = Math.max(0, Math.min(maxX, Math.round(startX + dx)));
-          state.params.y.value = Math.max(0, Math.min(maxY, Math.round(startY + dy)));
-          state.wm.updateViewLayout(state.root, state.params);
+          applyOverlayPosition(
+            Math.max(0, Math.min(maxX, Math.round(startX + dx))),
+            Math.max(0, Math.min(maxY, Math.round(startY + dy)))
+          );
         }
         return true;
       }
@@ -589,26 +991,28 @@
   }
 
   function setExpanded(context, expanded) {
-    if (!state.overlayAttached || state.ui === null || state.wm === null || state.params === null) {
+    if (!state.overlayAttached || state.ui === null) {
       return;
     }
 
     var View = Java.use("android.view.View");
-    var LayoutParams = Java.use("android.view.WindowManager$LayoutParams");
 
     if (expanded) {
       state.ui.collapsed.setVisibility(View.GONE.value);
       state.ui.panel.setVisibility(View.VISIBLE.value);
-      state.params.flags.value =
-        state.params.flags.value & ~LayoutParams.FLAG_NOT_FOCUSABLE.value;
-      state.params.flags.value =
-        state.params.flags.value | LayoutParams.FLAG_NOT_TOUCH_MODAL.value;
-      state.wm.updateViewLayout(state.root, state.params);
+      if (state.attachMode === "window" && state.params !== null && state.wm !== null) {
+        var LayoutParams = Java.use("android.view.WindowManager$LayoutParams");
+        state.params.flags.value =
+          state.params.flags.value & ~LayoutParams.FLAG_NOT_FOCUSABLE.value;
+        state.params.flags.value =
+          state.params.flags.value | LayoutParams.FLAG_NOT_TOUCH_MODAL.value;
+        state.wm.updateViewLayout(state.root, state.params);
+      }
 
       scheduleOnMain(function () {
         try {
           state.ui.field.requestFocus();
-          var imm = context.getSystemService("input_method");
+          var imm = getSystemServiceSafe(context, "input_method");
           if (imm !== null && imm !== undefined) {
             imm.showSoftInput(state.ui.field, 0);
           }
@@ -618,7 +1022,7 @@
       });
     } else {
       try {
-        var imm = context.getSystemService("input_method");
+        var imm = getSystemServiceSafe(context, "input_method");
         if (imm !== null && imm !== undefined) {
           imm.hideSoftInputFromWindow(state.ui.field.getWindowToken(), 0);
         }
@@ -628,9 +1032,12 @@
 
       state.ui.panel.setVisibility(View.GONE.value);
       state.ui.collapsed.setVisibility(View.VISIBLE.value);
-      state.params.flags.value =
-        state.params.flags.value | LayoutParams.FLAG_NOT_FOCUSABLE.value;
-      state.wm.updateViewLayout(state.root, state.params);
+      if (state.attachMode === "window" && state.params !== null && state.wm !== null) {
+        var LayoutParams = Java.use("android.view.WindowManager$LayoutParams");
+        state.params.flags.value =
+          state.params.flags.value | LayoutParams.FLAG_NOT_FOCUSABLE.value;
+        state.wm.updateViewLayout(state.root, state.params);
+      }
     }
   }
 
@@ -835,21 +1242,21 @@
     executeSource(DEFAULT_PAYLOAD, "default payload", null);
   }
 
-  function buildOverlayInterface(context) {
+  function createOverlayInterface(uiContext) {
+    var context = uiContext;
     var LinearLayout = Java.use("android.widget.LinearLayout");
     var EditText = Java.use("android.widget.EditText");
     var View = Java.use("android.view.View");
     var ViewGroupLayoutParams = Java.use("android.view.ViewGroup$LayoutParams");
     var Gravity = Java.use("android.view.Gravity");
     var Color = Java.use("android.graphics.Color");
-    var BuildVersion = Java.use("android.os.Build$VERSION");
-    var PixelFormat = Java.use("android.graphics.PixelFormat");
-    var LayoutParams = Java.use("android.view.WindowManager$LayoutParams");
 
     var density = context.getResources().getDisplayMetrics().density.value;
     var panelWidth = Math.round(320 * density);
     var matchParent = ViewGroupLayoutParams.MATCH_PARENT.value;
     var wrapContent = ViewGroupLayoutParams.WRAP_CONTENT.value;
+    state.clickHandlers = {};
+    state.touchHandlers = {};
 
     // Expandable container. It is invisible until the floating BLOX button is
     // tapped; collapsing restores the compact button and NOT_FOCUSABLE flag.
@@ -883,7 +1290,7 @@
     title.setLayoutParams(linearLayoutParams(0, wrapContent, 1.0, 0));
     header.addView(title);
 
-    var minimize = makeButton(context, "—", "#FF24324A", "#FF4B6288", function () {
+    var minimize = makeButton(context, "-", "#FF24324A", "#FF4B6288", function () {
       setExpanded(context, false);
     });
     minimize.setLayoutParams(
@@ -965,32 +1372,7 @@
     });
     attachDrag(title, null);
 
-    var wm = context.getSystemService("window");
-    if (wm === null || wm === undefined) {
-      throw new Error("WindowManager service is unavailable");
-    }
-
-    var SDK_INT = BuildVersion.SDK_INT.value;
-    var overlayType;
-    if (SDK_INT >= 26) {
-      overlayType = LayoutParams.TYPE_APPLICATION_OVERLAY.value;
-    } else {
-      overlayType = LayoutParams.TYPE_PHONE.value;
-    }
-
-    var initialFlags =
-      LayoutParams.FLAG_NOT_FOCUSABLE.value |
-      LayoutParams.FLAG_NOT_TOUCH_MODAL.value |
-      LayoutParams.FLAG_LAYOUT_IN_SCREEN.value;
-
-    var params = LayoutParams.$new(wrapContent, wrapContent, overlayType, initialFlags, PixelFormat.TRANSLUCENT.value);
-    params.gravity.value = Gravity.TOP.value | Gravity.START.value;
-    params.x.value = dp(context, 16);
-    params.y.value = dp(context, 120);
-
-    state.wm = wm;
     state.root = root;
-    state.params = params;
     state.collapsed = collapsed;
     state.panel = panel;
     state.field = field;
@@ -1003,40 +1385,108 @@
       field: field,
       status: status
     };
+    return state.ui;
+  }
 
-    wm.addView(root, params);
+  function attachWindowOverlay(context) {
+    var ViewGroupLayoutParams = Java.use("android.view.ViewGroup$LayoutParams");
+    var Gravity = Java.use("android.view.Gravity");
+    var BuildVersion = Java.use("android.os.Build$VERSION");
+    var PixelFormat = Java.use("android.graphics.PixelFormat");
+    var LayoutParams = Java.use("android.view.WindowManager$LayoutParams");
+    var wrapContent = ViewGroupLayoutParams.WRAP_CONTENT.value;
+
+    var wm = getSystemServiceSafe(context, "window");
+    if (wm === null || wm === undefined) {
+      throw new Error("WindowManager service is unavailable");
+    }
+
+    var ui = createOverlayInterface(context);
+    var sdkInt = BuildVersion.SDK_INT.value;
+    var overlayType;
+    if (sdkInt >= 26) {
+      overlayType = LayoutParams.TYPE_APPLICATION_OVERLAY.value;
+    } else {
+      overlayType = LayoutParams.TYPE_PHONE.value;
+    }
+
+    var initialFlags =
+      LayoutParams.FLAG_NOT_FOCUSABLE.value |
+      LayoutParams.FLAG_NOT_TOUCH_MODAL.value |
+      LayoutParams.FLAG_LAYOUT_IN_SCREEN.value;
+    var params = LayoutParams.$new(
+      wrapContent,
+      wrapContent,
+      overlayType,
+      initialFlags,
+      PixelFormat.TRANSLUCENT.value
+    );
+    params.gravity.value = Gravity.TOP.value | Gravity.START.value;
+    params.x.value = dp(context, 16);
+    params.y.value = dp(context, 120);
+
+    wm.addView(ui.root, params);
+    state.wm = wm;
+    state.params = params;
+    state.attachMode = "window";
+    state.inAppActivity = null;
     state.overlayAttached = true;
     logcat(
       "info",
       "Floating overlay attached (type=" +
         String(overlayType) +
         ", sdk=" +
-        String(SDK_INT) +
+        String(sdkInt) +
         ")"
     );
+    diagToast(context, "floating button attached");
     setStatus(state.statusText, state.statusIsError);
   }
 
-  function ensureOverlay(context) {
+  function attachInAppOverlay(context, activity) {
     if (state.overlayAttached) {
       return;
     }
-    scheduleOnMain(function () {
-      if (state.overlayAttached) {
-        return;
+    var FrameLayoutParams = Java.use("android.widget.FrameLayout$LayoutParams");
+    var ViewGroupLayoutParams = Java.use("android.view.ViewGroup$LayoutParams");
+    var Gravity = Java.use("android.view.Gravity");
+
+    var ui = createOverlayInterface(activity);
+    var layoutParams = FrameLayoutParams.$new(
+      ViewGroupLayoutParams.WRAP_CONTENT.value,
+      ViewGroupLayoutParams.WRAP_CONTENT.value,
+      Gravity.TOP.value | Gravity.START.value
+    );
+
+    state.wm = null;
+    state.params = null;
+    state.attachMode = "in_app";
+    state.inAppActivity = activity;
+    try {
+      activity.addContentView(ui.root, layoutParams);
+    } catch (addError) {
+      // Some OEM/cloud-phone Activity wrappers reject addContentView; attach
+      // the same view to android.R.id.content directly as a fallback.
+      var RId = Java.use("android.R$id");
+      var content = activity.findViewById(RId.content.value);
+      if (content === null || content === undefined) {
+        throw addError;
       }
-      try {
-        if (!hasOverlayPermission(context)) {
-          logcat("warn", "Overlay permission is not granted yet");
-          scheduleLater(watchOverlayPermission, 1000);
-          return;
-        }
-        buildOverlayInterface(context);
-      } catch (err) {
-        logcat("error", "Could not attach overlay: " + formatError(err));
-        showToast(context, "Overlay failed: " + formatError(err));
-      }
-    });
+      var ViewGroup = Java.use("android.view.ViewGroup");
+      Java.cast(content, ViewGroup).addView(ui.root, layoutParams);
+    }
+    ui.root.setX(dp(activity, 16));
+    ui.root.setY(dp(activity, 120));
+    state.overlayAttached = true;
+    logcat(
+      "info",
+      "In-app overlay button attached to " + String(activity.getClass().getName())
+    );
+    diagToast(context, "in-app button attached");
+    setStatus(state.statusText, state.statusIsError);
+    scheduleLater(function () {
+      watchInAppAttachment(context, activity);
+    }, 1000);
   }
 
   // ---------------------------------------------------------------------------
@@ -1080,8 +1530,6 @@
     Java.perform(function () {
       try {
         installPublicHelpers();
-        state.clickDispatcher = createClickDispatcher();
-        state.touchDispatcher = createTouchDispatcher();
         logcat("info", "Bootstrap started; waiting for Application context");
         pollForApplicationContext(0);
       } catch (err) {

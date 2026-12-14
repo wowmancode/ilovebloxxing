@@ -98,17 +98,34 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # The legacy "tools" package is gone from current SDK repositories;
+          # install only platform-tools and resolve sdkmanager explicitly below.
+          packages: platform-tools
 
       - name: Install Android Build-Tools
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "build-tools;${BUILD_TOOLS_VERSION}"
-          if [[ ! -x "${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}/zipalign" ]]; then
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$SDK_ROOT" -type f -path '*/bin/sdkmanager' 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo "sdkmanager not found under $SDK_ROOT" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "build-tools;${BUILD_TOOLS_VERSION}"
+          if [[ ! -x "${SDK_ROOT}/build-tools/${BUILD_TOOLS_VERSION}/zipalign" ]]; then
             echo "zipalign missing after installing build-tools;${BUILD_TOOLS_VERSION}" >&2
             exit 1
           fi
-          echo "${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}" >> "$GITHUB_PATH"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "${SDK_ROOT}/build-tools/${BUILD_TOOLS_VERSION}" >> "$GITHUB_PATH"
 
       - name: Download Apktool, APKEditor, and Frida Gadget on runner
         env:
